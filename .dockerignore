@@ -1,4 +1,7 @@
-data
-model
-.git
+**
+!pyproject.toml
+!requirements.txt
+!README.md
+!src/
 **/__pycache__
+**/*.egg-info

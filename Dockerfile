@@ -1,9 +1,13 @@
 FROM python:3.12-slim
+ENV PYTHONUNBUFFERED=1 PIP_NO_CACHE_DIR=1
 WORKDIR /app
-ENV PYTHONUNBUFFERED=1 PYTHONPATH=/app
+
 COPY requirements.txt .
-RUN pip install --no-cache-dir -r requirements.txt
-COPY common common
-COPY replay replay
-COPY training training
-COPY twin twin
+RUN pip install -r requirements.txt
+
+COPY pyproject.toml README.md ./
+COPY src src
+RUN pip install --no-deps .
+
+RUN useradd --create-home app
+USER app

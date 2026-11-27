@@ -1,0 +1,74 @@
+# Train the model once:  docker compose run --rm --build train
+# Start everything:      docker compose up --build
+# Dashboard:             http://localhost:8000
+# Replay settings:       see .env.example
+
+x-app: &app
+  image: train-digital-twin
+  build: .
+  environment: &env
+    MQTT_HOST: broker
+    MODEL_DIR: /model
+    DATA_FILE: /data/vibration_raw.csv
+
+services:
+  broker:
+    image: eclipse-mosquitto:2
+    volumes:
+      - ./docker/mosquitto.conf:/mosquitto/config/mosquitto.conf:ro
+    ports:
+      - "127.0.0.1:1883:1883"
+    healthcheck:
+      test: ["CMD", "mosquitto_sub", "-t", "$$SYS/broker/version", "-C", "1", "-W", "3"]
+      interval: 2s
+      timeout: 5s
+      retries: 15
+
+  twin:
+    <<: *app
+    command: python -m digital_twin.twin --port 8000
+    environment:
+      <<: *env
+      WEB_HOST: 0.0.0.0
+    volumes:
+      - ./model:/model:ro
+    ports:
+      - "127.0.0.1:8000:8000"
+    depends_on:
+      broker:
+        condition: service_healthy
+    healthcheck:  # healthy once the twin is subscribed, so the replay cannot start too early
+      test:
+        - CMD
+        - python
+        - -c
+        - "import urllib.request; urllib.request.urlopen('http://localhost:8000/api/health')"
+      interval: 2s
+      timeout: 5s
+      retries: 30
+
+  replay:
+    <<: *app
+    command: python -m digital_twin.replay
+    environment:
+      <<: *env
+      SPEED: ${SPEED:-10}
+      START: ${START:-auto}
+      END: ${END:-end}
+      DURATION: ${DURATION:-0}
+      STARTUP_DELAY: ${STARTUP_DELAY:-10}
+    volumes:
+      - ./data:/data:ro
+      - ./model:/model:ro
+    depends_on:
+      twin:
+        condition: service_healthy
+
+  train:
+    <<: *app
+    command: python -m digital_twin.ml.train --data /data/vibration_raw.csv --out /model
+    user: root  # writes into the mounted ./model folder
+    volumes:
+      - ./data:/data:ro
+      - ./model:/model
+    profiles: ["train"]

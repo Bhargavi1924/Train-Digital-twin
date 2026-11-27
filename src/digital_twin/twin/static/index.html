@@ -5,50 +5,10 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Train Track Digital Twin</title>
 <link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css">
+<link rel="stylesheet" href="/static/style.css">
 <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
 <script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.1/dist/chart.umd.min.js"></script>
-<style>
-  :root {
-    --bg:#f4f2ed; --card:#fbfaf6; --ink:#14213d; --mute:#5b6678; --line:#dad6cc;
-    --ok:#2a9d8f; --warn:#e9892c; --bad:#d62839; --pend:#9aa5b1; --accent:#17766c;
-  }
-  @media (prefers-color-scheme: dark) {
-    :root { --bg:#0f1b2d; --card:#17263c; --ink:#f1efe9; --mute:#a9b6c6; --line:#2b3d57;
-            --ok:#3cc1b0; --warn:#f4a261; --bad:#ff5c6c; --accent:#5cd1c2; }
-  }
-  * { box-sizing:border-box; }
-  body { margin:0; font:15px/1.4 "DM Sans", system-ui, sans-serif; background:var(--bg); color:var(--ink); }
-  header { display:flex; flex-wrap:wrap; gap:12px 24px; align-items:center; padding:12px 20px;
-           border-bottom:1px solid var(--line); }
-  header h1 { font-size:18px; margin:0; margin-right:auto; }
-  .chip { padding:3px 10px; border-radius:999px; background:var(--card); border:1px solid var(--line);
-          font-size:13px; white-space:nowrap; }
-  .chip.bad { border-color:var(--bad); color:var(--bad); }
-  main { display:grid; grid-template-columns:minmax(0,1.5fr) minmax(0,1fr); gap:14px; padding:14px 20px; }
-  @media (max-width:1000px) { main { grid-template-columns:1fr; } }
-  .card { background:var(--card); border:1px solid var(--line); border-radius:12px; padding:12px 14px; }
-  .card h2 { font-size:13px; text-transform:uppercase; letter-spacing:.06em; color:var(--mute); margin:0 0 8px; }
-  #map { height:600px; border-radius:8px; }
-  .kpis { display:grid; grid-template-columns:repeat(4,1fr); gap:10px; }
-  .kpi b { display:block; font-size:24px; line-height:1.1; }
-  .kpi span { font-size:12px; color:var(--mute); }
-  .legend { display:flex; gap:14px; font-size:13px; margin-top:8px; flex-wrap:wrap; }
-  .legend i { display:inline-block; width:22px; height:6px; border-radius:3px; margin-right:6px; vertical-align:middle; }
-  canvas { max-height:170px; }
-  ul.events { list-style:none; margin:0; padding:0; max-height:200px; overflow:auto; font-size:14px; }
-  ul.events li { padding:5px 0; border-bottom:1px solid var(--line); }
-  ul.events li.anomaly { color:var(--bad); font-weight:600; }
-  ul.events li.drift, ul.events li.gap, ul.events li.quality { color:var(--warn); }
-  table { width:100%; border-collapse:collapse; font-size:13px; }
-  td, th { text-align:left; padding:3px 4px; border-bottom:1px solid var(--line); }
-  td.num { text-align:right; font-variant-numeric:tabular-nums; }
-  tr.stale td { color:var(--bad); }
-  .bar { height:8px; border-radius:4px; background:var(--line); overflow:hidden; margin:6px 0; }
-  .bar div { height:100%; background:var(--accent); width:0; transition:width .3s; }
-  .span2 { grid-column:1/-1; }
-  .cols { display:grid; grid-template-columns:repeat(3,minmax(0,1fr)); gap:14px; }
-  @media (max-width:1000px) { .cols { grid-template-columns:1fr; } }
-</style>
+<script src="/static/app.js" defer></script>
 </head>
 <body>
 <header>
@@ -63,10 +23,12 @@
     <h2>Route and track health</h2>
     <div id="map"></div>
     <div class="legend">
-      <span><i style="background:var(--pend)"></i>no data yet</span>
-      <span><i style="background:var(--ok)"></i>normal</span>
-      <span><i style="background:var(--warn)"></i>elevated vibration</span>
-      <span><i style="background:var(--bad)"></i>anomalous</span>
+      <span><i class="pending"></i>not enough data</span>
+      <span><i class="normal"></i>normal</span>
+      <span><i class="elevated"></i>elevated vibration</span>
+      <span><i class="anomalous"></i>anomalous</span>
+      <span><i class="gps_unreliable"></i>GPS unreliable</span>
+      <span><i class="uncertain"></i>faded: location uncertain</span>
       <label><input type="checkbox" id="follow" checked> follow train</label>
     </div>
   </section>
@@ -74,11 +36,22 @@
     <div class="card">
       <h2>Train</h2>
       <div class="kpis">
-        <div class="kpi"><b id="k-speed">-</b><span>speed km/h</span></div>
+        <div class="kpi"><b id="k-speed">-</b><span id="k-speed-label">speed km/h</span></div>
         <div class="kpi"><b id="k-state">-</b><span>motion state</span></div>
         <div class="kpi"><b id="k-seg">-</b><span>segment (1 km)</span></div>
         <div class="kpi"><b id="k-dist">-</b><span>distance km</span></div>
       </div>
+    </div>
+    <div class="card">
+      <h2>Replay</h2>
+      <div class="controls" id="controls">
+        <button type="button" data-action="start">&#9654; Start</button>
+        <button type="button" data-action="stop">&#9632; Stop</button>
+        <button type="button" data-action="restart">&#8635; Restart</button>
+      </div>
+      <div class="controls" id="speed"><span class="muted">speed</span></div>
+      <div class="bar"><div id="prog"></div></div>
+      <div class="muted" id="replay">-</div>
     </div>
     <div class="card"><h2>Vibration RMS per second (mg)</h2><canvas id="c-rms"></canvas></div>
     <div class="card"><h2>Anomaly score (lower = more abnormal)</h2><canvas id="c-score"></canvas></div>
@@ -89,135 +62,13 @@
       <div>
         <h2>Cabin environment</h2>
         <table id="env"></table>
-        <h2 style="margin-top:14px">Replay</h2>
-        <div class="bar"><div id="prog"></div></div>
-        <div id="replay" style="font-size:13px;color:var(--mute)">-</div>
       </div>
       <div style="grid-column:span 2">
-        <h2>Sensors (age in data time, red = no update for > 3 s)</h2>
+        <h2>Sensors (raw values; red = continuous sensor with no recent update)</h2>
         <table id="sensors"></table>
       </div>
     </div>
   </section>
 </main>
-
-<script>
-const COLORS = {pending:"#9aa5b1", normal:"#2a9d8f", elevated:"#e9892c", anomalous:"#d62839"};
-const MAXPTS = 300;
-const $ = id => document.getElementById(id);
-const hms = t => new Date(t*1000).toISOString().substr(11,8);
-
-// ---- map ----------------------------------------------------------------------------
-const map = L.map("map").setView([40.9, -1.5], 7);
-L.tileLayer("https://tile.openstreetmap.org/{z}/{x}/{y}.png",
-  {maxZoom:18, attribution:"&copy; OpenStreetMap contributors"}).addTo(map);
-const segLayers = {};
-const trainMarker = L.circleMarker([0,0], {radius:9, color:"#14213d", weight:3, fillColor:"#ffd166", fillOpacity:1});
-let trainOnMap = false;
-
-function applySegment(s) {
-  const style = {color:COLORS[s.state]||COLORS.pending, weight:7, opacity:.9};
-  if (!segLayers[s.id]) segLayers[s.id] = L.polyline(s.path, style).addTo(map);
-  else { segLayers[s.id].setLatLngs(s.path); segLayers[s.id].setStyle(style); }
-  segLayers[s.id].bindTooltip(
-    `Segment ${s.id}: ${s.state}<br>windows scored ${s.n_scored} of ${s.n}, anomalous ${s.n_anom}<br>` +
-    `RMS mean ${s.rms_mean} / max ${s.rms_max} mg<br>avg speed ${s.speed_kmh} km/h`);
-}
-
-// ---- charts -------------------------------------------------------------------------
-function mkChart(id, label, color) {
-  return new Chart($(id), {
-    type:"line",
-    data:{labels:[], datasets:[
-      {label, data:[], borderColor:color, borderWidth:1.5, pointRadius:[], pointBackgroundColor:[], tension:.2},
-      {label:"threshold", data:[], borderColor:"#d62839", borderDash:[6,4], borderWidth:1, pointRadius:0}]},
-    options:{animation:false, responsive:true, maintainAspectRatio:false,
-      plugins:{legend:{display:false}}, scales:{x:{ticks:{maxTicksLimit:6}}}}});
-}
-const cRms = mkChart("c-rms", "RMS", "#17766c");
-const cScore = mkChart("c-score", "score", "#5b6678");
-let threshold = null;
-
-function pushWindow(w) {
-  for (const [c, val] of [[cRms, w.rms], [cScore, w.score]]) {
-    if (val === null) continue;
-    c.data.labels.push(hms(w.t));
-    c.data.datasets[0].data.push(val);
-    c.data.datasets[0].pointRadius.push(w.flag ? 5 : 0);
-    c.data.datasets[0].pointBackgroundColor.push("#d62839");
-    c.data.datasets[1].data.push(c === cScore ? threshold : null);
-    if (c.data.labels.length > MAXPTS) {
-      c.data.labels.shift();
-      c.data.datasets.forEach(d => { d.data.shift(); if (d.pointRadius.length) d.pointRadius.shift();
-                                      if (d.pointBackgroundColor) d.pointBackgroundColor.shift(); });
-    }
-  }
-}
-
-// ---- events -------------------------------------------------------------------------
-function pushEvent(e) {
-  const li = document.createElement("li");
-  li.className = e.type;
-  li.textContent = `${e.clock}  ${e.msg}`;
-  $("events").prepend(li);
-  while ($("events").children.length > 100) $("events").lastChild.remove();
-}
-
-// ---- state panels -------------------------------------------------------------------
-const fmtVal = (n, v) => n.startsWith("gps/l") ? v.toFixed(5) : (Number.isInteger(v) ? v : +v.toFixed(2));
-
-function applyState(st) {
-  $("clock").textContent = st.clock ? `${st.date} ${st.clock} UTC (data time)` : "waiting for replay ...";
-  const ml = st.ml;
-  $("mlchip").textContent = ml.enabled ? "ML: anomaly model active" : "ML: no model loaded";
-  if (ml.threshold !== null) threshold = ml.threshold;
-  const d = st.drift;
-  $("drift").textContent = d.shift === null ? "Drift: collecting ..." :
-      `Drift: ${d.active ? "DETECTED" : "none"} (${d.shift > 0 ? "+" : ""}${d.shift} sigma)`;
-  $("drift").className = "chip" + (d.active ? " bad" : "");
-  const t = st.train;
-  $("k-speed").textContent = t.speed_kmh ?? "-";
-  $("k-state").textContent = t.state ?? "-";
-  $("k-seg").textContent = t.segment ?? "-";
-  $("k-dist").textContent = t.distance_km ?? "-";
-  if (t.lat !== null) {
-    trainMarker.setLatLng([t.lat, t.lon]);
-    if (!trainOnMap) { trainMarker.addTo(map); trainOnMap = true; map.setView([t.lat, t.lon], 9); }
-    if ($("follow").checked) map.panTo([t.lat, t.lon], {animate:false});
-  }
-  const fmt = {"env/temperature":["Temperature","°C",1], "env/humidity":["Humidity","%",0],
-               "env/pressure":["Pressure","hPa",0]};
-  $("env").innerHTML = Object.entries(fmt).map(([k,[n,u,dec]]) => {
-    const e = st.env[k]; if (!e) return `<tr><td>${n}</td><td class="num">-</td><td></td></tr>`;
-    const v = u === "hPa" ? e.v/100 : e.v;
-    return `<tr><td>${n}</td><td class="num">${v.toFixed(dec)} ${u}</td><td>${e.ok ? "" : "implausible, ignored"}</td></tr>`;
-  }).join("");
-  $("sensors").innerHTML = "<tr><th>Sensor</th><th>Value</th><th>Age (s)</th></tr>" +
-    Object.entries(st.sensors).map(([n,s]) =>
-      `<tr class="${s.age > 3 ? "stale" : ""}"><td>${n}</td><td class="num">${fmtVal(n, s.v)} ${s.unit}</td><td class="num">${s.age}</td></tr>`).join("");
-  const r = st.replay || {};
-  $("prog").style.width = ((r.progress || 0) * 100) + "%";
-  $("replay").textContent = r.state ?
-    `${r.state}, speed ${r.speed}x, sent ${r.sent_total ?? "-"} / received ${st.received}` +
-    (r.lag_ms ? `, timing error mean ${r.lag_ms.mean} ms, max ${r.lag_ms.max} ms` : "") : "no replay running";
-}
-
-// ---- websocket ----------------------------------------------------------------------
-function connect() {
-  const ws = new WebSocket((location.protocol === "https:" ? "wss://" : "ws://") + location.host + "/ws");
-  ws.onopen = () => { $("conn").textContent = "live"; };
-  ws.onclose = () => { $("conn").textContent = "reconnecting"; setTimeout(connect, 2000); };
-  ws.onmessage = ev => {
-    const m = JSON.parse(ev.data);
-    if (m.type === "reset") { location.reload(); return; }
-    applyState(m.state);
-    m.segments.forEach(applySegment);
-    m.windows.forEach(pushWindow);
-    m.events.forEach(pushEvent);
-    cRms.update("none"); cScore.update("none");
-  };
-}
-connect();
-</script>
 </body>
 </html>

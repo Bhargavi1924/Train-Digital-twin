@@ -1,306 +1,466 @@
-"""Step 3 + 4: the representation model of the digital twin.
+"""The representation model of the digital twin and how incoming readings change it.
 
-No network code in here: `TwinState.handle(topic, t, value)` is called for every sensor
-message, so the model can be unit-tested without a broker.
+No network code here: `handle(name, message)` is called for every sensor message, so the model
+can be tested without a broker. Call `score_pending()` after a batch of messages to run the
+anomaly model on the vibration windows completed in that batch.
 
-Entities
-  Train        position, speed, motion state (stopped/accelerating/cruising/braking),
-               distance travelled, current track segment
-  TrackSegment 1 km piece of the route: vibration statistics, share of anomalous windows,
-               health (pending / normal / elevated / anomalous)
-  Sensor       last value, age (data time), message count, bad-quality count
-  Environment  temperature, humidity, pressure with a quality flag
-  Window       1 s vibration window with its anomaly score (the ML result)
-Relations     Train --located_on--> TrackSegment --next--> TrackSegment
-Events        motion state change, anomaly alert, data gap, bad sensor value, drift on/off
+Events: motion state change, anomaly alert, data gap, failed data check, drift on/off.
 """
+
 import threading
 from collections import deque
-from datetime import datetime, timezone
+from dataclasses import dataclass
 
-from common.config import (ALERT_COOLDOWN_S, ANOMALOUS_RATE, BY_NAME, DRIFT_SIGMA,
-                           DRIFT_WINDOWS, ELEVATED_RATE, GAP_S, SEGMENT_LEN_M, SENSORS,
-                           TOPIC_ROOT, VALID_RANGE)
-from common.features import Aligner, FeatureStream, haversine_m
+from ..config import (
+    ALERT_COOLDOWN_S,
+    ALERT_MIN_FLAGS,
+    ALERT_WINDOW_COUNT,
+    DRIFT_SIGMA,
+    DRIFT_WINDOWS,
+    GAP_S,
+    MOTION_HOLD_COUNT,
+    REPLAY_SPEED_MAX,
+    REPLAY_SPEED_MIN,
+    SEGMENT_LEN_M,
+    SEGMENT_MAX_SPEED_KMH,
+    SEGMENT_PATH_STEP_M,
+    SPEED_RANGE_MARGIN,
+    STALE_SENSOR_S,
+)
+from ..messaging import sensor_topic
+from ..ml.model import AnomalyModel
+from ..processing.align import Aligner
+from ..processing.features import FeatureStream, Window
+from ..processing.geo import haversine_m
+from ..processing.quality import Issue, QualityChecker
+from ..processing.speed import SpeedEstimator
+from ..sensors import ACCEL_NAMES, BY_NAME, GPS_NAMES, SENSORS
+from ..timeutil import format_utc
+from .entities import TrackSegment, Train
 
-ACC_NAMES = ("imu/accel_x", "imu/accel_y", "imu/accel_z")
-GPS_NAMES = ("gps/lat", "gps/lon")
+# A value with one of these issues is shown as invalid; other failures are simply skipped.
+INVALID_VALUE = {Issue.BAD_VALUE, Issue.OUT_OF_RANGE}
 
 
-class Segment:
-    def __init__(self, idx, path):
-        self.id = idx
-        self.path = path                  # [[lat, lon], ...] for the map
-        self.n = self.n_scored = self.n_anom = self.alerts = 0   # n = all windows, n_scored = ML scored
-        self.rms_sum = self.rms_max = self.speed_sum = 0.0
-        self.state = "pending"
-        self.ver = 0
-
-    def update_health(self, has_model):
-        if not has_model or self.n_scored < 3:
-            self.state = "pending"
-            return
-        rate = self.n_anom / self.n_scored
-        if rate >= ANOMALOUS_RATE and self.n_anom >= 2:
-            self.state = "anomalous"
-        elif rate >= ELEVATED_RATE and self.n_anom >= 1:
-            self.state = "elevated"
-        else:
-            self.state = "normal"
-
-    def to_dict(self):
-        n = max(self.n, 1)
-        return {"id": self.id, "state": self.state, "n": self.n, "n_scored": self.n_scored,
-                "n_anom": self.n_anom, "alerts": self.alerts, "rms_mean": round(self.rms_sum / n, 1),
-                "rms_max": round(self.rms_max, 1), "speed_kmh": round(self.speed_sum / n, 1),
-                "path": self.path}
+@dataclass
+class _PendingWindow:
+    window: Window
+    segment: TrackSegment | None
 
 
 class TwinState:
-    def __init__(self, model=None):
+    def __init__(self, model: AnomalyModel | None = None) -> None:
         self.lock = threading.RLock()
         self.model = model
-        self.epoch = 0
-        self._init()
+        self.epoch = 0  # increases when a new replay run starts
+        self.run_id: str | None = None
+        self._old_runs: set[str] = set()
+        self._clear()
 
-    # ------------------------------------------------------------------ lifecycle
-    def _init(self):
-        self.fs = FeatureStream()
-        self.gps_align = Aligner(GPS_NAMES)
-        self.acc_align = Aligner(ACC_NAMES)
-        self.sensors = {}                 # name -> [t_last, value]
-        self.received = {}                # topic -> message count
-        self.invalid = {}                 # name -> number of out-of-range values
-        self.env = {}                     # name -> {"v", "ok"}
+    def _clear(self) -> None:
+        self.quality = QualityChecker()
+        self.features = FeatureStream(SpeedEstimator())
+        self._gps = Aligner(GPS_NAMES)
+        self._accel = Aligner(ACCEL_NAMES)
+        self.sensors: dict[str, tuple[float | None, object]] = {}  # name -> (time, raw value)
+        self.received: dict[str, int] = {}
+        self.env: dict[str, dict] = {}
         self.msg_count = 0
-        self.data_t = None
-        self.train = {"lat": None, "lon": None, "speed_kmh": 0.0, "state": None,
-                      "heading": None, "altitude": None, "distance_km": 0.0, "segment": None}
-        self.segments = {}
-        self.cur = None
-        self.seg_ver = self.win_seq = self.evt_seq = 0
-        self.windows = deque(maxlen=3000)
-        self.events = deque(maxlen=500)
-        self.recent_flags = deque(maxlen=3)
-        self.scores = deque(maxlen=DRIFT_WINDOWS)
-        self.last_alert_t = -1e18
-        self.flag_total = self.win_total = 0
+        self.data_t: float | None = None
+        self.train = Train()
+        self.segments: dict[int, TrackSegment] = {}
+        self.current: TrackSegment | None = None
+        self._entry = (0.0, 0.0)  # time and distance when the train entered `current`
+        self.windows: deque[dict] = deque(maxlen=3000)
+        self.events: deque[dict] = deque(maxlen=500)
         self.drift = {"active": False, "shift": None, "rate": None}
-        self.out_of_range = False         # speed above the range the model was trained on
-        self.replay = {}
-        self._last_eval = None
-        self._cand, self._cand_n = None, 0
+        self.replay: dict = {}
+        self.win_total = self.flag_total = 0
+        self._segment_version = self._window_seq = self._event_seq = 0
+        self._pending: list[_PendingWindow] = []
+        self._recent_flags: deque[bool] = deque(maxlen=ALERT_WINDOW_COUNT)
+        self._scores: deque[float] = deque(maxlen=DRIFT_WINDOWS)
+        self._last_alert_t = float("-inf")
+        self._out_of_range = False  # speed above what the model was trained on
+        self._initialised = False
+        self._last_motion_eval: float | None = None
+        self._candidate, self._candidate_count = None, 0
 
-    def reset(self):
-        with self.lock:
-            self._init()
+    # ---- replay messages ---------------------------------------------------------------------
+    def _begin_run(self, run_id: str | None) -> bool:
+        """Switch to a new run if `run_id` is one. False for leftovers of an earlier run."""
+        if run_id is None or run_id == self.run_id:
+            return True
+        if run_id in self._old_runs:
+            return False
+        if self.run_id is not None:
+            self._old_runs.add(self.run_id)
+        if self.run_id is not None or self.msg_count:
+            self._clear()
             self.epoch += 1
+        self.run_id = run_id
+        return True
 
-    # ------------------------------------------------------------------ input
-    def handle_status(self, d):
-        """Message from the replay application (progress, summary)."""
+    def handle_init(self, situation: dict) -> None:
+        """Initial situation of a run: where the train is before the first reading arrives."""
         with self.lock:
-            if d.get("state") == "started":
-                self.reset()
-            self.replay = d
+            if not self._begin_run(situation.get("run")) or self._initialised:
+                return
+            self._initialised = True
+            distance_m = situation.get("distance_m") or 0.0
+            self.features.speed.cum_m += distance_m
+            self.train.distance_km = round(self.features.speed.cum_m / 1000, 3)
+            if self.train.lat is None and situation.get("lat") is not None:
+                self.train.lat, self.train.lon = situation["lat"], situation["lon"]
+                self.train.segment = int(distance_m // SEGMENT_LEN_M)
 
-    def handle(self, topic, t, v):
-        """One sensor message. `t` = dataset timestamp (epoch s), `v` = value."""
-        name = topic[len(TOPIC_ROOT) + 1:]
+    def handle_status(self, status: dict) -> None:
         with self.lock:
+            if not self._begin_run(status.get("run")):
+                return
+            if status.get("state") == "finished" and "sent" in status:
+                self._verify_delivery(status["sent"])
+            # an "offline" notice has no progress fields: keep what is already known
+            self.replay = {**self.replay, **status}
+
+    def _verify_delivery(self, sent: dict[str, int]) -> None:
+        """The replay's final counts reveal losses that sequence numbers cannot (at the end)."""
+        missing = sum(max(0, n - self.received.get(topic, 0)) for topic, n in sent.items())
+        if missing:
+            self._event(self.data_t, "quality", f"{missing} readings sent but not received")
+
+    # ---- sensor readings ------------------------------------------------------------------------
+    def handle(self, name: str, message: dict) -> None:
+        """One sensor message: {"ts": ..., "v": <value>, "seq": <counter>, "run": <id>}."""
+        if name not in BY_NAME:
+            return
+        value = message.get("v")
+        with self.lock:
+            if not self._begin_run(message.get("run")):
+                return
+            checked = self.quality.check(name, message.get("ts"), value, message.get("seq"))
+            self._report(name, value, checked.t, checked.issues)
+            if Issue.REDELIVERED in checked.issues:
+                return
             self.msg_count += 1
+            topic = sensor_topic(name)
             self.received[topic] = self.received.get(topic, 0) + 1
-            if self.data_t is not None and t - self.data_t > GAP_S:
-                self._event(t, "gap", f"No sensor data for {t - self.data_t:.1f} s")
-            if self.data_t is None or t > self.data_t:
-                self.data_t = t
-            self.sensors[name] = [t, v]
+            self.sensors[name] = (checked.t, value)
+            if checked.t is not None:
+                if self.data_t is not None and checked.t - self.data_t > GAP_S:
+                    silence = checked.t - self.data_t
+                    self._event(checked.t, "gap", f"No sensor data for {silence:.1f} s")
+                if self.data_t is None or checked.t > self.data_t:
+                    self.data_t = checked.t
 
-            rng = VALID_RANGE.get(name)
-            ok = rng is None or rng[0] <= v <= rng[1]
-            if not ok:
-                self.invalid[name] = self.invalid.get(name, 0) + 1
-                if self.invalid[name] == 1:
-                    self._event(t, "quality", f"Implausible {name} value {v:g} ignored")
-
+            if name.startswith("env/") or name == "gps/alt":
+                invalid = bool(INVALID_VALUE.intersection(checked.issues))
+                if checked.usable or invalid:
+                    self._on_slow_value(name, value, ok=not invalid)
+            if not checked.usable:
+                return
             if name in GPS_NAMES:
-                s = self.gps_align.add(name, t, v)
-                if s:
-                    self._on_gps(t, s["gps/lat"], s["gps/lon"])
-            elif name in ACC_NAMES:
-                s = self.acc_align.add(name, t, v)
-                if s:
-                    w = self.fs.add_accel(t, *(s[k] for k in ACC_NAMES))
-                    if w:
-                        self._on_window(w)
-            elif name == "gps/alt":
-                self.train["altitude"] = v if ok else None
+                sample = self._gps.add(name, checked.t, checked.value)
+                if sample:
+                    self._on_position(checked.t, *(sample[n] for n in GPS_NAMES))
+            elif name in ACCEL_NAMES:
+                sample = self._accel.add(name, checked.t, checked.value)
+                if sample:
+                    window = self.features.add_accel(checked.t, *(sample[n] for n in ACCEL_NAMES))
+                    if window:
+                        self._pending.append(_PendingWindow(window, self.current))
             elif name == "nav/heading":
-                self.train["heading"] = v
-            elif name.startswith("env/"):
-                self.env[name] = {"v": v, "ok": ok}
+                self.train.heading = checked.value
 
-    # ------------------------------------------------------------------ derived state
-    def _event(self, t, kind, msg):
-        self.evt_seq += 1
-        self.events.append({"seq": self.evt_seq, "t": t, "type": kind, "msg": msg})
-
-    def _bump(self, seg):
-        self.seg_ver += 1
-        seg.ver = self.seg_ver
-
-    def _on_gps(self, t, lat, lon):
-        self.fs.add_gps(t, lat, lon)
-        sp = self.fs.speed
-        tr = self.train
-        tr.update(lat=lat, lon=lon, speed_kmh=round(sp.speed_ms * 3.6, 1),
-                  distance_km=round(sp.cum_m / 1000, 3))
-        idx = int(sp.cum_m // SEGMENT_LEN_M)
-        if self.cur is None or idx != self.cur.id:       # relation: Train located_on Segment
-            start = self.cur.path[-1] if self.cur else [round(lat, 5), round(lon, 5)]
-            seg = Segment(idx, [start, [round(lat, 5), round(lon, 5)]])
-            self.segments[idx] = seg
-            self.cur = seg
-            self._bump(seg)
+    def _on_slow_value(self, name: str, value: object, ok: bool) -> None:
+        if name == "gps/alt":
+            self.train.altitude = value if ok else None
         else:
-            last = self.cur.path[-1]
-            if haversine_m(last[0], last[1], lat, lon) >= 100:
-                self.cur.path.append([round(lat, 5), round(lon, 5)])
-                self._bump(self.cur)
-        tr["segment"] = self.cur.id
-        self._eval_motion(t, sp)
+            self.env[name] = {"v": value, "ok": ok}
 
-    def _eval_motion(self, t, sp):
-        if not sp.ready or (self._last_eval is not None and t - self._last_eval < 1.0):
-            return
-        self._last_eval = t
-        cand = sp.motion_state
-        cur = self.train["state"]
-        if cur is None:
-            self.train["state"] = cand
-            return
-        if cand == cur:
-            self._cand, self._cand_n = None, 0
-            return
-        self._cand_n = self._cand_n + 1 if cand == self._cand else 1
-        self._cand = cand
-        if self._cand_n >= 3:                            # state must hold for 3 s
-            self.train["state"] = cand
-            self._event(t, "motion", f"Train is now {cand} ({self.train['speed_kmh']:.0f} km/h)")
-            self._cand, self._cand_n = None, 0
+    def _report(self, name: str, value: object, t: float | None, issues: list[Issue]) -> None:
+        """One event the first time a sensor fails a given check."""
+        for issue in issues:
+            if issue is Issue.GAP or self.quality.counts[name][issue] > 1:
+                continue
+            label = issue.value.replace("_", " ")
+            self._event(t or self.data_t, "quality", f"{name}: {label} (value {value})")
 
-    def _on_window(self, w):
-        """A new 1 s vibration window: run the ML model and update the representation."""
-        self.win_seq += 1
-        feat = w["feat"]
-        score = flagged = None
-        if self.model is not None:
-            # Do not judge conditions the model never saw: faster than the training data
-            limit = self.model.meta.get("speed_max_kmh")
-            in_range = limit is None or w["speed_kmh"] <= limit * 1.05
-            if in_range:
-                score = self.model.score(feat)
-                flagged = score < self.model.threshold
-            elif not self.out_of_range:
-                self._event(w["t1"], "quality",
-                            f"Speed {w['speed_kmh']:.0f} km/h is above the training range "
-                            f"({limit:.0f} km/h): vibration is not scored. Retrain with more data.")
-            self.out_of_range = not in_range
-        seg = self.cur
-        self.windows.append({
-            "seq": self.win_seq, "t": w["t1"], "rms": round(feat[0], 2),
-            "score": None if score is None else round(score, 4),
-            "flag": bool(flagged), "speed_kmh": round(w["speed_kmh"], 1),
-            "seg": seg.id if seg else None})
-        if seg is not None:
-            seg.n += 1
-            seg.rms_sum += feat[0]
-            seg.rms_max = max(seg.rms_max, feat[0])
-            seg.speed_sum += w["speed_kmh"]
-            if score is not None:
-                seg.n_scored += 1
-                seg.n_anom += 1 if flagged else 0
-            seg.update_health(self.model is not None)
-            self._bump(seg)
+    # ---- derived state ------------------------------------------------------------------------
+    def _event(self, t: float | None, kind: str, message: str) -> None:
+        self._event_seq += 1
+        self.events.append({"seq": self._event_seq, "t": t, "type": kind, "msg": message})
+
+    def _touch(self, segment: TrackSegment) -> None:
+        self._segment_version += 1
+        segment.version = self._segment_version
+
+    def _on_position(self, t: float, lat: float, lon: float) -> None:
+        speed = self.features.speed
+        rejected = speed.rejected
+        self.features.add_gps(t, lat, lon)
+        if speed.rejected > rejected:
+            self.quality.record("gps/lat", Issue.GPS_JUMP)
+            if self.quality.counts["gps/lat"][Issue.GPS_JUMP] == 1:
+                self._event(t, "quality", "GPS positions imply an impossible speed: speed held")
+        train = self.train
+        train.lat, train.lon = lat, lon
+        train.speed_kmh = round(speed.speed_kmh, 1)
+        train.speed_reliable = speed.reliable
+        train.distance_km = round(speed.cum_m / 1000, 3)
+        self._locate(t, lat, lon, speed.cum_m)
+        self._evaluate_motion(t, speed)
+
+    def _locate(self, t: float, lat: float, lon: float, distance_m: float) -> None:
+        """Maintains the relation Train located_on TrackSegment and the segment's map path."""
+        point = [round(lat, 5), round(lon, 5)]
+        index = int(distance_m // SEGMENT_LEN_M)
+        if self.current is None or index != self.current.id:
+            previous = self.current
+            if previous:
+                self._leave(previous, t, distance_m)
+            start = previous.path[-1] if previous else point
+            self.current = self.segments[index] = TrackSegment(index, [start, point])
+            self.current.location_uncertain = bool(previous and previous.gps_unreliable)
+            self._entry = (t, distance_m)
+            self._touch(self.current)
+        elif haversine_m(*self.current.path[-1], lat, lon) >= SEGMENT_PATH_STEP_M:
+            self.current.path.append(point)
+            self._touch(self.current)
+        self.train.segment = index
+
+    def _leave(self, segment: TrackSegment, t: float, distance_m: float) -> None:
+        """A segment crossed at an impossible speed has no usable location data."""
+        entry_t, entry_m = self._entry
+        if t <= entry_t:
+            return
+        segment.gps_speed_kmh = (distance_m - entry_m) / (t - entry_t) * 3.6
+        self._touch(segment)
+        if segment.gps_speed_kmh <= SEGMENT_MAX_SPEED_KMH:
+            return
+        segment.mark_gps_unreliable()
+        before = self.segments.get(segment.id - 1)
+        if before and not before.gps_unreliable:  # start of an unreliable stretch
+            before.location_uncertain = True
+            self._touch(before)
+            self._event(
+                t,
+                "quality",
+                f"GPS unreliable from segment {segment.id}: positions jump, "
+                "vibration there cannot be located",
+            )
+
+    def _evaluate_motion(self, t: float, speed: SpeedEstimator) -> None:
+        if not speed.ready or not speed.reliable:
+            return
+        if self._last_motion_eval is not None and t - self._last_motion_eval < 1.0:
+            return
+        self._last_motion_eval = t
+        candidate = speed.motion_state
+        if self.train.state is None:
+            self.train.state = candidate
+            return
+        if candidate == self.train.state:
+            self._candidate, self._candidate_count = None, 0
+            return
+        self._candidate_count = self._candidate_count + 1 if candidate == self._candidate else 1
+        self._candidate = candidate
+        if self._candidate_count >= MOTION_HOLD_COUNT:
+            self.train.state = candidate
+            self._event(t, "motion", f"Train is now {candidate} ({self.train.speed_kmh:.0f} km/h)")
+            self._candidate, self._candidate_count = None, 0
+
+    # ---- anomaly detection ---------------------------------------------------------------------
+    def score_pending(self) -> None:
+        """Score the completed vibration windows in one model call and apply the results."""
+        with self.lock:
+            pending, self._pending = self._pending, []
+            epoch = self.epoch
+        if not pending:
+            return
+        scorable = [self._can_score(item.window) for item in pending]
+        features = [item.window.features for item, ok in zip(pending, scorable, strict=True) if ok]
+        scores = iter(self.model.score_many(features) if features else [])
+        with self.lock:
+            if epoch != self.epoch:
+                return
+            for item, ok in zip(pending, scorable, strict=True):
+                self._apply_window(item, next(scores) if ok else None)
+
+    def _can_score(self, window: Window) -> bool:
+        if self.model is None:
+            return False
+        # never judge data the model was trained on
+        if window.t0 <= self.model.meta.get("train_end", float("-inf")):
+            return False
+        # never judge conditions the model has not seen
+        limit = self.model.meta.get("speed_max_kmh")
+        in_range = limit is None or window.speed_kmh <= limit * SPEED_RANGE_MARGIN
+        if not in_range and not self._out_of_range:
+            self._event(
+                window.t1,
+                "quality",
+                f"Speed {window.speed_kmh:.0f} km/h is above the training range "
+                f"({limit:.0f} km/h): vibration is not scored",
+            )
+        self._out_of_range = not in_range
+        return in_range
+
+    def _apply_window(self, item: _PendingWindow, score: float | None) -> None:
+        window, segment = item.window, item.segment
+        rms = window.features[0]
+        flagged = None if score is None else score < self.model.threshold
+        self._window_seq += 1
+        self.windows.append(
+            {
+                "seq": self._window_seq,
+                "t": window.t1,
+                "rms": round(rms, 2),
+                "score": None if score is None else round(score, 4),
+                "flag": bool(flagged),
+                "speed_kmh": round(window.speed_kmh, 1),
+                "seg": segment.id if segment else None,
+            }
+        )
+        if segment is not None:
+            segment.add_window(rms, window.speed_kmh, flagged)
+            self._touch(segment)
         if score is None:
             return
         self.win_total += 1
-        self.flag_total += 1 if flagged else 0
-        self.recent_flags.append(bool(flagged))
-        if flagged and sum(self.recent_flags) >= 2 and w["t1"] - self.last_alert_t >= ALERT_COOLDOWN_S:
-            self.last_alert_t = w["t1"]
-            if seg is not None:
-                seg.alerts += 1
-            self._event(w["t1"], "anomaly",
-                        f"Abnormal vibration in segment {seg.id if seg else '?'} "
-                        f"(RMS {feat[0]:.0f} mg at {w['speed_kmh']:.0f} km/h)")
-        self._update_drift(w["t1"], score)
+        self.flag_total += int(flagged)
+        self._recent_flags.append(flagged)
+        if (
+            flagged
+            and sum(self._recent_flags) >= ALERT_MIN_FLAGS
+            and window.t1 - self._last_alert_t >= ALERT_COOLDOWN_S
+        ):
+            self._last_alert_t = window.t1
+            note = ""
+            if segment is not None:
+                segment.alerts += 1
+                if segment.gps_unreliable or segment.location_uncertain:
+                    note = ", location uncertain"
+            self._event(
+                window.t1,
+                "anomaly",
+                f"Abnormal vibration in segment {segment.id if segment else '?'} "
+                f"(RMS {rms:.0f} mg at {window.speed_kmh:.0f} km/h){note}",
+            )
+        self._update_drift(window.t1, score)
 
-    def _update_drift(self, t, score):
-        """Drift indicator: has the score distribution moved away from the training data?"""
-        self.scores.append(score)
-        if len(self.scores) < DRIFT_WINDOWS // 2:      # wait for 2.5 min of windows
+    def _update_drift(self, t: float, score: float) -> None:
+        """Has the score distribution moved away from the training data?"""
+        self._scores.append(score)
+        if len(self._scores) < DRIFT_WINDOWS // 2:
             return
         meta = self.model.meta
-        mean = sum(self.scores) / len(self.scores)
+        mean = sum(self._scores) / len(self._scores)
         shift = (mean - meta["score_mean"]) / max(meta["score_std"], 1e-9)
         active = abs(shift) > DRIFT_SIGMA
         if active != self.drift["active"]:
-            self._event(t, "drift", "Drift detected: scores differ from the training period "
-                        f"({shift:+.1f} sigma). Consider retraining." if active
-                        else "Drift indicator back to normal")
-        self.drift = {"active": active, "shift": round(shift, 2),
-                      "rate": round(self.flag_total / max(self.win_total, 1), 3)}
+            self._event(
+                t,
+                "drift",
+                f"Drift detected: scores differ from the training period ({shift:+.1f} sigma)"
+                if active
+                else "Drift indicator back to normal",
+            )
+        self.drift = {
+            "active": active,
+            "shift": round(shift, 2),
+            "rate": round(self.flag_total / max(self.win_total, 1), 3),
+        }
 
-    # ------------------------------------------------------------------ output
-    @staticmethod
-    def _hms(t):
-        return None if t is None else datetime.fromtimestamp(t, timezone.utc).strftime("%H:%M:%S")
-
-    def snapshot(self):
+    # ---- output --------------------------------------------------------------------
+    def snapshot(self) -> dict:
         with self.lock:
-            d = self.data_t
-            sensors = {n: {"v": v, "age": round(d - t, 1), "unit": BY_NAME[n].unit}
-                       for n, (t, v) in self.sensors.items() if d is not None and n in BY_NAME}
-            rep = dict(self.replay)
-            rep.pop("sent", None)
-            if rep.get("end") and rep.get("start") and d:
-                rep["progress"] = round(min(1.0, max(0.0, (d - rep["start"]) /
-                                                     max(rep["end"] - rep["start"], 1))), 4)
-            return {"epoch": self.epoch, "data_t": d, "clock": self._hms(d),
-                    "date": None if d is None else datetime.fromtimestamp(d, timezone.utc).strftime("%Y-%m-%d"),
-                    "train": dict(self.train), "env": dict(self.env), "sensors": sensors,
-                    "drift": dict(self.drift), "replay": rep, "received": self.msg_count,
-                    "ml": {"enabled": self.model is not None,
-                           "threshold": self.model.threshold if self.model else None,
-                           "algorithm": self.model.meta.get("algorithm") if self.model else None}}
+            now = self.data_t
+            sensors = {
+                name: {
+                    "v": value,
+                    "age": None if t is None or now is None else round(now - t, 1),
+                    "unit": BY_NAME[name].unit,
+                    "mode": BY_NAME[name].mode,
+                    "issues": dict(self.quality.counts.get(name, {})),
+                }
+                for name, (t, value) in self.sensors.items()
+            }
+            replay = {k: v for k, v in self.replay.items() if k != "sent"}
+            if now and "start" in replay and "end" in replay:
+                span = max(replay["end"] - replay["start"], 1)
+                replay["progress"] = round(min(1.0, max(0.0, (now - replay["start"]) / span)), 4)
+            model = self.model
+            return {
+                "epoch": self.epoch,
+                "data_t": now,
+                "clock": None if now is None else format_utc(now),
+                "date": None if now is None else format_utc(now, "%Y-%m-%d"),
+                "train": self.train.to_dict(),
+                "env": dict(self.env),
+                "sensors": sensors,
+                "drift": dict(self.drift),
+                "replay": replay,
+                "received": self.msg_count,
+                "limits": {
+                    "speed_min": REPLAY_SPEED_MIN,
+                    "speed_max": REPLAY_SPEED_MAX,
+                    "stale_s": STALE_SENSOR_S,
+                },
+                "ml": {
+                    "enabled": model is not None,
+                    "threshold": model.threshold if model else None,
+                    "algorithm": model.meta.get("algorithm") if model else None,
+                },
+            }
 
-    def delta(self, cur, init=False):
-        """Changes since the cursor `cur` (per websocket client). init=True sends history."""
+    def delta(self, cursor: dict | None = None) -> tuple[dict, dict]:
+        """Changes since `cursor` (one per dashboard client). None returns recent history."""
         with self.lock:
-            if init:
-                segs = [s.to_dict() for s in self.segments.values()]
-                wins = list(self.windows)[-300:]
-                evts = list(self.events)[-100:]
+            if cursor is None:
+                segments = list(self.segments.values())
+                windows = list(self.windows)[-300:]
+                events = list(self.events)[-100:]
             else:
-                segs = [s.to_dict() for s in self.segments.values() if s.ver > cur["seg"]]
-                wins = [w for w in self.windows if w["seq"] > cur["win"]]
-                evts = [e for e in self.events if e["seq"] > cur["evt"]]
-            cur = {"seg": self.seg_ver, "win": self.win_seq, "evt": self.evt_seq}
-            return {"segments": segs, "windows": wins,
-                    "events": [dict(e, clock=self._hms(e["t"])) for e in evts]}, cur
+                segments = [s for s in self.segments.values() if s.version > cursor["segment"]]
+                windows = [w for w in self.windows if w["seq"] > cursor["window"]]
+                events = [e for e in self.events if e["seq"] > cursor["event"]]
+            cursor = {
+                "segment": self._segment_version,
+                "window": self._window_seq,
+                "event": self._event_seq,
+            }
+            changes = {
+                "segments": [s.to_dict() for s in segments],
+                "windows": windows,
+                "events": [
+                    dict(e, clock="-" if e["t"] is None else format_utc(e["t"])) for e in events
+                ],
+            }
+            return changes, cursor
 
-    def stats(self):
-        """Validation helper: messages sent by the replay vs received by the twin."""
+    def stats(self) -> dict:
+        """Validation: messages sent by the replay vs received here, and failed checks."""
         with self.lock:
             sent = self.replay.get("sent")
-            rows = []
-            for s in SENSORS:
-                tp = f"{TOPIC_ROOT}/{s.name}"
-                rows.append({"topic": tp, "mode": s.mode, "kind": s.kind,
-                             "received": self.received.get(tp, 0),
-                             "sent": None if sent is None else sent.get(tp, 0),
-                             "invalid": self.invalid.get(s.name, 0)})
-            return {"replay_state": self.replay.get("state"), "lag_ms": self.replay.get("lag_ms"),
-                    "windows_scored": self.win_total, "windows_flagged": self.flag_total,
-                    "sensors": rows}
+            sensors = []
+            for sensor in SENSORS:
+                topic = sensor_topic(sensor.name)
+                sensors.append(
+                    {
+                        "topic": topic,
+                        "mode": sensor.mode,
+                        "kind": sensor.kind,
+                        "received": self.received.get(topic, 0),
+                        "sent": None if sent is None else sent.get(topic, 0),
+                        "issues": dict(self.quality.counts.get(sensor.name, {})),
+                    }
+                )
+            return {
+                "replay_state": self.replay.get("state"),
+                "replay_speed": self.replay.get("speed"),
+                "lag_ms": self.replay.get("lag_ms"),
+                "windows_scored": self.win_total,
+                "windows_flagged": self.flag_total,
+                "sensors": sensors,
+            }

@@ -1,0 +1,225 @@
+"""The representation model, the ingest worker and the API."""
+
+import json
+
+import pytest
+from fastapi.testclient import TestClient
+
+from conftest import HZ, SPEED_MS
+from digital_twin.messaging import INIT_TOPIC, STATUS_TOPIC
+from digital_twin.twin.api import create_app
+from digital_twin.twin.entities import Health
+from digital_twin.twin.service import TwinService
+from digital_twin.twin.state import TwinState
+
+METRES_PER_DEGREE = 111_195
+START = 1_747_206_000.0  # 2025-05-14T07:00:00Z
+
+
+class FakeModel:
+    """Flags every window with a large vibration."""
+
+    threshold = -0.5
+
+    def __init__(self, train_end=0.0):
+        self.meta = {"train_end": train_end, "score_mean": -0.4, "score_std": 0.05}
+
+    def score_many(self, features):
+        return [-0.9 if f[0] > 100 else -0.4 for f in features]
+
+
+def timestamp(second):
+    return f"2025-05-14T07:{int(second // 60):02d}:{second % 60:06.3f}Z"
+
+
+def feed(state, seconds, rough=lambda second: False, position=lambda s: SPEED_MS * s):
+    """Drive north at constant speed; `rough` seconds shake ten times harder."""
+    for i in range(int(seconds * HZ)):
+        second = i / HZ
+        ts = timestamp(second)
+        amplitude = 200 if rough(second) else 20
+        shake = amplitude if i % 2 else -amplitude
+        readings = {
+            "gps/lat": 40.0 + position(second) / METRES_PER_DEGREE,
+            "gps/lon": -3.0,
+            "imu/accel_x": shake,
+            "imu/accel_y": shake,
+            "imu/accel_z": 1000 + shake,
+        }
+        for name, value in readings.items():
+            state.handle(name, {"ts": ts, "v": value, "seq": i + 1})
+        if i % HZ == 0:
+            state.score_pending()
+    state.score_pending()
+
+
+def test_train_and_segments_follow_the_readings():
+    state = TwinState(FakeModel())
+    feed(state, 60)
+
+    assert state.train.speed_kmh == pytest.approx(180, rel=0.02)
+    assert state.train.state == "cruising"
+    assert state.train.distance_km == pytest.approx(3.0, rel=0.02)
+    assert sorted(state.segments) == [0, 1, 2]
+    assert state.train.segment == 2
+    assert state.segments[1].state is Health.NORMAL
+
+
+def test_a_rough_stretch_marks_its_segment_and_raises_an_alert():
+    state = TwinState(FakeModel())
+    feed(state, 60, rough=lambda s: 25 <= s < 35)  # segment 1 covers 20 s to 40 s
+
+    assert state.segments[1].state is Health.ANOMALOUS
+    assert state.segments[0].state is Health.NORMAL
+    alerts = [e for e in state.events if e["type"] == "anomaly"]
+    assert alerts and "segment 1" in alerts[0]["msg"]
+
+
+def test_windows_from_the_training_period_are_not_scored():
+    state = TwinState(FakeModel(train_end=START + 10))
+    feed(state, 20)
+
+    assert 0 < state.win_total < 10
+
+
+def test_initial_situation_offsets_distance_and_segment():
+    state = TwinState()
+    state.handle_init({"run": "a", "distance_m": 12_000, "lat": 40.0, "lon": -3.0})
+    assert state.train.segment == 12
+
+    feed(state, 10)
+    assert state.train.distance_km == pytest.approx(12.5, rel=0.01)
+
+
+def test_a_new_run_starts_from_a_clean_state():
+    state = TwinState()
+    state.handle_init({"run": "a", "distance_m": 0})
+    feed(state, 5)
+
+    state.handle_init({"run": "b", "distance_m": 0})
+
+    assert state.epoch == 1 and state.msg_count == 0 and not state.segments
+
+
+def test_raw_values_are_kept_when_a_check_fails():
+    state = TwinState()
+    state.handle("env/pressure", {"ts": timestamp(0), "v": 71317.234375, "seq": 1})
+
+    assert state.sensors["env/pressure"][1] == 71317.234375
+    assert state.env["env/pressure"] == {"v": 71317.234375, "ok": False}
+    assert state.stats()["sensors"][-1]["issues"] == {"out_of_range": 1}
+    assert [e["type"] for e in state.events] == ["quality"]
+
+
+def test_ingest_processes_queued_mqtt_payloads():
+    service = TwinService(TwinState(), "localhost", 1883)
+    reading = json.dumps({"ts": timestamp(0), "v": 21.5, "seq": 1}).encode()
+    service.process(
+        [
+            (INIT_TOPIC, b'{"run": "a", "distance_m": 0}'),
+            (STATUS_TOPIC, b'{"run": "a", "state": "running", "speed": 10}'),
+            ("train/env/temperature", reading),
+            ("train/env/temperature", b"not json"),
+        ]
+    )
+
+    assert service.state.msg_count == 1
+    assert service.state.replay["state"] == "running"
+
+
+@pytest.fixture
+def api():
+    service = TwinService(TwinState(), "localhost", 1883)
+    requested = []
+    service.send_replay_command = lambda command, **args: requested.append((command, args))
+    return service, TestClient(create_app(service)), requested  # lifespan not started
+
+
+def test_speed_endpoint_forwards_valid_requests(api):
+    service, client, requested = api
+    service.subscribed.set()
+    service.state.replay = {"state": "running"}
+
+    assert client.post("/api/replay/speed", json={"speed": 20}).status_code == 202
+    assert requested == [("set_speed", {"speed": 20})]
+
+
+@pytest.mark.parametrize("body", [{"speed": 0}, {"speed": 1000}, {"speed": "x"}, {}])
+def test_speed_endpoint_rejects_bad_values(api, body):
+    _, client, requested = api
+
+    assert client.post("/api/replay/speed", json=body).status_code == 422
+    assert not requested
+
+
+def test_speed_endpoint_needs_a_running_replay(api):
+    _, client, _ = api
+
+    assert client.post("/api/replay/speed", json={"speed": 5}).status_code == 409
+
+
+def test_health_and_dashboard(api):
+    service, client, _ = api
+
+    assert client.get("/api/health").status_code == 503
+    service.subscribed.set()
+    assert client.get("/api/health").status_code == 200
+    for path in ("/", "/static/app.js", "/static/style.css"):
+        assert client.get(path).status_code == 200
+
+
+def test_readings_lost_at_the_end_are_reported():
+    state = TwinState()
+    state.handle("env/temperature", {"ts": timestamp(0), "v": 20.0, "seq": 1})
+
+    state.handle_status({"run": None, "state": "finished", "sent": {"train/env/temperature": 4}})
+
+    assert state.events[-1]["msg"] == "3 readings sent but not received"
+
+
+def test_segments_the_positions_jump_across_are_marked_gps_unreliable():
+    state = TwinState(FakeModel())
+    # a steady 50 m/s, then the positions leap 3 km ahead within one second at t = 30 s
+    feed(state, 90, position=lambda s: 50 * s + 3000 * min(max(s - 30, 0), 1))
+
+    unreliable = [i for i, seg in state.segments.items() if seg.state is Health.GPS_UNRELIABLE]
+    assert {2, 3} <= set(unreliable)  # crossed entirely within the leap
+    assert unreliable == list(range(unreliable[0], unreliable[-1] + 1))
+    assert state.segments[0].state is Health.NORMAL
+    assert state.segments[unreliable[0] - 1].location_uncertain
+    assert state.segments[unreliable[-1] + 1].location_uncertain
+    assert sum("GPS unreliable from segment" in e["msg"] for e in state.events) == 1
+
+
+@pytest.mark.parametrize("action", ["start", "stop", "restart"])
+def test_control_endpoint_forwards_commands(api, action):
+    service, client, requested = api
+    service.subscribed.set()
+    service.state.replay = {"state": "finished"}
+
+    assert client.post("/api/replay/control", json={"action": action}).status_code == 202
+    assert requested == [(action, {})]
+
+
+def test_control_endpoint_rejects_unknown_actions_and_an_offline_replay(api):
+    service, client, requested = api
+    service.subscribed.set()
+    service.state.replay = {"state": "offline"}
+
+    assert client.post("/api/replay/control", json={"action": "pause"}).status_code == 422
+    assert client.post("/api/replay/control", json={"action": "start"}).status_code == 409
+    assert not requested
+
+
+def test_leftover_messages_of_an_earlier_run_are_ignored():
+    state = TwinState()
+    reading = {"ts": timestamp(0), "v": 20.0, "seq": 500}
+    state.handle("env/temperature", {**reading, "run": "a"})
+    state.handle_init({"run": "b", "distance_m": 0})
+
+    state.handle("env/temperature", {**reading, "run": "a"})
+    state.handle_status({"run": "a", "state": "running"})
+    assert state.run_id == "b" and state.msg_count == 0 and not state.replay
+
+    state.handle("env/temperature", {**reading, "seq": 1, "run": "b"})
+    assert state.msg_count == 1

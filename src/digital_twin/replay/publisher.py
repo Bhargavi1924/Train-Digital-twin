@@ -1,148 +1,217 @@
-"""Step 2: historical replay.
+"""Streams the recorded readings to the MQTT broker as if they were live.
 
-Streams the recorded sensor data to an MQTT broker as if it were live:
-  * every sensor has its own topic (train/<sensor>), every reading is its own message
-  * a reading with dataset time T is published at wall-clock  t0 + (T - T0) / SPEED
-  * all sensors are periodic; slow ones are published only when their value changes
-
-Configuration through environment variables (or command line flags):
-  MQTT_HOST, MQTT_PORT, DATA_FILE, MODEL_DIR, SPEED, START, END, DURATION, STARTUP_DELAY
-  START = auto (first moment after the training period) | begin | ISO time | epoch seconds
+Every sensor has its own topic and every reading is its own message. Timestamps and values are
+sent exactly as recorded. The speed can be changed while running through `CONTROL_TOPIC`.
 """
-import argparse
+
 import array
 import json
-import os
+import logging
+import threading
 import time
-from datetime import datetime, timezone
-from pathlib import Path
+import uuid
+from collections import deque
+from collections.abc import Callable
 
 import numpy as np
-import paho.mqtt.client as mqtt
+import pandas as pd
+from paho.mqtt.client import MQTT_ERR_NO_CONN, MQTT_ERR_SUCCESS
 
-from common.config import SENSORS, STATUS_TOPIC, topic
-from common.data import load_clean
+from ..config import REPLAY_SPEED_MAX, REPLAY_SPEED_MIN
+from ..dataset import EPOCH_COLUMN, TIMESTAMP_COLUMN, publish_mask
+from ..messaging import (
+    CONTROL_TOPIC,
+    INIT_TOPIC,
+    QOS,
+    SENSOR_QOS,
+    STATUS_TOPIC,
+    encode_reading,
+    sensor_topic,
+)
+from ..sensors import SENSORS
+from ..timeutil import format_utc
+from .schedule import Schedule
+
+STATUS_EVERY_S = 1.0
+# Backpressure: at most about CHECKPOINT_EVERY * MAX_CHECKPOINTS readings may be waiting to be sent.
+CHECKPOINT_EVERY = 1000
+MAX_CHECKPOINTS = 10
+PUBLISH_TIMEOUT_S = 60.0
+
+log = logging.getLogger(__name__)
 
 
-def parse_time(s: str) -> float:
-    try:
-        return float(s)
-    except ValueError:
-        return datetime.fromisoformat(s.replace("Z", "+00:00")).astimezone(timezone.utc).timestamp()
-
-
-def lag_stats(lag) -> dict:
-    if len(lag) == 0:
+def lag_stats(lag_s) -> dict:
+    """Lateness against the schedule, in milliseconds."""
+    if len(lag_s) == 0:
         return {"mean": 0.0, "p95": 0.0, "max": 0.0}
-    a = np.asarray(lag) * 1000.0
-    return {"mean": round(float(a.mean()), 3), "p95": round(float(np.percentile(a, 95)), 3),
-            "max": round(float(a.max()), 3)}
+    ms = np.asarray(lag_s) * 1000.0
+    return {
+        "mean": round(float(ms.mean()), 3),
+        "p95": round(float(np.percentile(ms, 95)), 3),
+        "max": round(float(ms.max()), 3),
+    }
 
 
-def connect(host, port) -> mqtt.Client:
-    c = mqtt.Client(mqtt.CallbackAPIVersion.VERSION2, client_id="replay")
-    while True:
+def valid_speed(speed: object) -> bool:
+    return (
+        isinstance(speed, int | float)
+        and not isinstance(speed, bool)
+        and REPLAY_SPEED_MIN <= speed <= REPLAY_SPEED_MAX
+    )
+
+
+class Replayer:
+    def __init__(
+        self,
+        client,
+        frame: pd.DataFrame,
+        speed: float,
+        initial: dict,
+        clock: Callable[[], float] = time.perf_counter,
+    ) -> None:
+        if not valid_speed(speed):
+            raise ValueError(f"speed must be {REPLAY_SPEED_MIN:g}..{REPLAY_SPEED_MAX:g}: {speed}")
+        self.client = client
+        self.speed = float(speed)
+        self.initial = initial
+        self.clock = clock
+        self.run_id = uuid.uuid4().hex[:8]
+        self.t = frame[EPOCH_COLUMN].to_numpy()
+        self.timestamps = frame[TIMESTAMP_COLUMN].to_numpy(dtype=object)
+        self.values = frame[[s.column for s in SENSORS]].to_numpy(dtype=object)
+        self.mask = publish_mask(frame)
+        self.topics = [sensor_topic(s.name) for s in SENSORS]
+        self.counts = [0] * len(SENSORS)
+        self.lag = array.array("d")
+        self.state = "waiting"
+        self.data_t = float(self.t[0])
+        self._schedule: Schedule | None = None
+        self._requested: float | None = None
+        self._wake = threading.Event()
+        self._checkpoints: deque = deque()
+        self._since_checkpoint = 0
+
+    # ---- control (called from the MQTT thread) --------------------------------------------
+    def on_control(self, client, userdata, message) -> None:
         try:
-            c.connect(host, port, keepalive=60)
-            break
-        except OSError as e:
-            print(f"broker not reachable ({e}), retrying ...", flush=True)
-            time.sleep(1)
-    c.loop_start()
-    return c
+            command = json.loads(message.payload)
+            if command.get("cmd") != "set_speed" or not valid_speed(command.get("speed")):
+                log.warning("rejected control message: %s", command)
+                return
+        except (ValueError, AttributeError):
+            log.warning("unreadable control message: %r", message.payload)
+            return
+        self.request_speed(command["speed"])
 
+    def request_speed(self, speed: float) -> None:
+        self._requested = float(speed)
+        self._wake.set()
 
-def main():
-    e = os.environ.get
-    ap = argparse.ArgumentParser()
-    ap.add_argument("--host", default=e("MQTT_HOST", "localhost"))
-    ap.add_argument("--port", type=int, default=int(e("MQTT_PORT", "1883")))
-    ap.add_argument("--data", default=e("DATA_FILE", "data/vibration_raw.csv"))
-    ap.add_argument("--model-dir", default=e("MODEL_DIR", "model"))
-    ap.add_argument("--speed", type=float, default=float(e("SPEED", "10")))
-    ap.add_argument("--start", default=e("START", "auto"))
-    ap.add_argument("--end", default=e("END", "end"))
-    ap.add_argument("--duration", type=float, default=float(e("DURATION", "0")),
-                    help="replay only this many seconds of data time (0 = until END)")
-    ap.add_argument("--startup-delay", type=float, default=float(e("STARTUP_DELAY", "10")))
-    a = ap.parse_args()
+    # ---- publishing -------------------------------------------------------------------------
+    def publish_status(self, **extra):
+        status = {
+            "run": self.run_id,
+            "state": self.state,
+            "speed": self.speed,
+            "start": float(self.t[0]),
+            "end": float(self.t[-1]),
+            "data_t": self.data_t,
+            "sent_total": sum(self.counts),
+            **extra,
+        }
+        return self.client.publish(STATUS_TOPIC, json.dumps(status), qos=QOS, retain=True)
 
-    df = load_clean(a.data)
-    t_all = df["t"].to_numpy()
+    def _apply_requested_speed(self) -> None:
+        speed, self._requested = self._requested, None
+        if speed is None or speed == self.speed:
+            return
+        log.info("speed %gx -> %gx", self.speed, speed)
+        self.speed = speed
+        if self._schedule:
+            self._schedule.set_speed(speed, self.clock())
+        self.publish_status(lag_ms=lag_stats(self.lag[-5000:]))
 
-    # ---- choose the replayed period (data time) ----------------------------------------
-    if a.start == "auto":
-        meta = Path(a.model_dir) / "meta.json"
-        t_start = json.loads(meta.read_text())["train_end"] if meta.exists() else t_all[0]
-        print("START=auto ->", "after the training period" if meta.exists() else
-              "no model found, starting at the beginning", flush=True)
-    elif a.start == "begin":
-        t_start = t_all[0]
-    else:
-        t_start = parse_time(a.start)
-    t_end = t_all[-1] if a.end == "end" else parse_time(a.end)
-    if a.duration > 0:
-        t_end = min(t_end, t_start + a.duration)
-    df = df[(df["t"] > t_start) & (df["t"] <= t_end)].reset_index(drop=True)
-    if df.empty:
-        raise SystemExit("no data in the selected period")
+    def _wait_until(self, deadline: Callable[[], float]) -> float:
+        """Sleep until `deadline()`, reacting to speed changes. Returns the current time."""
+        while True:
+            if self._requested is not None:
+                self._apply_requested_speed()
+            now = self.clock()
+            delay = deadline() - now
+            if delay <= 0:
+                return now
+            self._wake.wait(delay)
+            self._wake.clear()
 
-    t = df["t"].to_numpy()
-    vals = df[[s.column for s in SENSORS]].to_numpy(dtype=float)
-    mask = ~np.isnan(vals)
-    for j, s in enumerate(SENSORS):          # slow sensors: publish only on a new value
-        if s.mode == "on_change":
-            changed = np.ones(len(t), dtype=bool)
-            changed[1:] = vals[1:, j] != vals[:-1, j]
-            mask[:, j] &= changed
-    topics = [topic(s) for s in SENSORS]
-    T0 = float(t[0])
-    n_rows = len(t)
+    def run(self, startup_delay: float = 0.0) -> None:
+        self.client.publish(
+            INIT_TOPIC,
+            json.dumps({"run": self.run_id, **self.initial}),
+            qos=QOS,
+            retain=True,
+        )
+        self.publish_status()
+        log.info(
+            "%d rows, %s - %s UTC at %gx; starting in %.0f s",
+            len(self.t),
+            format_utc(self.t[0]),
+            format_utc(self.t[-1]),
+            self.speed,
+            startup_delay,
+        )
+        start_at = self.clock() + startup_delay
+        self._wait_until(lambda: start_at)
 
-    client = connect(a.host, a.port)
+        self.state = "running"
+        self._schedule = Schedule(self.clock(), float(self.t[0]), self.speed)
+        self.publish_status()
+        last_status = self.clock()
+        for i, t in enumerate(self.t):
+            now = self._wait_until(lambda t=t: self._schedule.target(t))
+            self.lag.append(now - self._schedule.target(t))
+            self.data_t = float(t)
+            self._publish_row(i)
+            if now - last_status >= STATUS_EVERY_S:
+                last_status = now
+                self.publish_status(lag_ms=lag_stats(self.lag[-5000:]))
+        self._finish()
 
-    def status(state, **extra):
-        msg = {"state": state, "speed": a.speed, "start": T0, "end": float(t[-1]), **extra}
-        client.publish(STATUS_TOPIC, json.dumps(msg), qos=0)
+    def _publish_row(self, i: int) -> None:
+        timestamp = self.timestamps[i]
+        row = self.values[i]
+        for j in np.flatnonzero(self.mask[i]):
+            self.counts[j] += 1
+            payload = encode_reading(timestamp, row[j], self.counts[j])
+            self._track(self.client.publish(self.topics[j], payload, qos=SENSOR_QOS))
 
-    print(f"{n_rows:,} rows to replay, {datetime.fromtimestamp(T0, timezone.utc):%H:%M:%S} - "
-          f"{datetime.fromtimestamp(t[-1], timezone.utc):%H:%M:%S} UTC at {a.speed}x; "
-          f"waiting {a.startup_delay:.0f} s so the dashboard can be opened ...", flush=True)
-    time.sleep(a.startup_delay)
-    status("started", rows=n_rows)
-    time.sleep(0.5)
+    def _track(self, info) -> None:
+        """Fail loudly if a reading cannot be queued, and wait when the broker falls behind."""
+        if info.rc != MQTT_ERR_SUCCESS and info.rc != MQTT_ERR_NO_CONN:
+            raise RuntimeError(f"could not publish a reading: MQTT error {info.rc}")
+        self._since_checkpoint += 1
+        if self._since_checkpoint < CHECKPOINT_EVERY:
+            return
+        self._since_checkpoint = 0
+        self._checkpoints.append(info)
+        if len(self._checkpoints) > MAX_CHECKPOINTS:
+            self._checkpoints.popleft().wait_for_publish(PUBLISH_TIMEOUT_S)
 
-    # ---- the replay loop: absolute schedule, no drift ---------------------------------
-    counts = [0] * len(SENSORS)
-    lag = array.array("d")
-    t_wall0 = time.perf_counter()
-    last_status = t_wall0
-    for i in range(n_rows):
-        target = t_wall0 + (t[i] - T0) / a.speed
-        now = time.perf_counter()
-        if target > now:
-            time.sleep(target - now)
-            now = time.perf_counter()
-        lag.append(now - target)                       # > 0 means we are late
-        ti = t[i]
-        row = vals[i].tolist()
-        for j in np.flatnonzero(mask[i]):
-            client.publish(topics[j], f'{{"t":{ti:.6f},"v":{row[j]!r}}}', qos=0)
-            counts[j] += 1
-        if now - last_status >= 2.0:
-            last_status = now
-            status("running", data_t=float(ti), sent_total=sum(counts),
-                   lag_ms=lag_stats(lag[-5000:]))
+    def _finish(self) -> None:
+        self.state = "finished"
+        final = lag_stats(self.lag)
+        sent = dict(zip(self.topics, self.counts, strict=True))
+        status = {"sent": sent, "lag_ms": final}
+        # wait until the broker has acknowledged everything, the final status last
+        self.publish_status(**status).wait_for_publish(PUBLISH_TIMEOUT_S)
+        log.info(
+            "finished: %d messages, lateness mean %s ms, p95 %s ms, max %s ms",
+            sum(self.counts),
+            final["mean"],
+            final["p95"],
+            final["max"],
+        )
 
-    sent = {topics[j]: counts[j] for j in range(len(SENSORS))}
-    final = lag_stats(lag)
-    status("finished", data_t=float(t[-1]), sent_total=sum(counts), sent=sent, lag_ms=final)
-    time.sleep(1.0)
-    client.loop_stop()
-    client.disconnect()
-    print(f"finished: {sum(counts):,} messages, lateness mean {final['mean']} ms, "
-          f"p95 {final['p95']} ms, max {final['max']} ms", flush=True)
-
-
-if __name__ == "__main__":
-    main()
+    def subscribe_control(self) -> None:
+        self.client.message_callback_add(CONTROL_TOPIC, self.on_control)
+        self.client.on_connect = lambda client, *args: client.subscribe(CONTROL_TOPIC, qos=QOS)

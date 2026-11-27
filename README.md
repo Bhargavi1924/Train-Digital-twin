@@ -1,97 +1,159 @@
 # Train Track Digital Twin
 
-Digital shadow of one real train journey (Madrid → Barcelona): the recorded sensor data is
-replayed through an MQTT broker, a twin service turns the readings into a model of the
-train and the track, an anomaly detector scores the vibration, and a dashboard shows it live.
+A digital shadow of one real train journey (Madrid → Barcelona). The recorded sensor data is
+replayed as if it were live, a twin service turns the readings into a model of the train and the
+track, unusual vibration is flagged, and a dashboard shows it on a route map.
+
+**Problem.** Vibration measurements alone do not show where an unusual event occurred or the
+operating conditions around it. **Users.** Maintenance engineers, who examine flagged track
+sections and the supporting readings, and inspection planners, who prioritise locations for
+follow-up inspections.
 
 ```
-vibration_raw.csv ─► replay ─► MQTT broker ─► twin (model + ML) ─► dashboard (browser)
-                     (Step 2)  (mosquitto)     (Steps 3, 4)          (Step 5)
-                                  all four run as Docker containers (Step 6)
+vibration_raw.csv ─► replay ─► MQTT broker ─► twin (checks, model, ML) ─► dashboard
+                       ▲            │                     │
+                       └────────────┴── speed control ◄───┘
 ```
 
 ## Run it
 
-1. Put the dataset in `data/vibration_raw.csv`
-   (https://zenodo.org/records/17607068, file `vibration_raw.csv`, 65.6 MB).
-2. Train the anomaly model once (uses the first 35 % of the journey):
-   `docker compose run --rm train`
-3. Start everything: `docker compose up --build`
-4. Open http://localhost:8000. After 10 s the replay starts, right after the training period.
+Requirements: Docker Desktop, and the dataset file
+[`vibration_raw.csv`](https://zenodo.org/records/17607068) (65.6 MB) in `data/`.
 
-Other speed or period: `SPEED=50 docker compose up`, `START=2025-05-14T07:30:00Z DURATION=600 docker compose up`.
-Run the replay again: `docker compose restart replay`.
-Without a trained model the twin still runs, but without anomaly detection.
+```bash
+docker compose run --rm --build train   # once: train the anomaly model into model/
+docker compose up --build               # start broker, twin and replay
+```
 
-## Where each project step lives
+Open <http://localhost:8000>. The replay starts after about 10 s, right after the training period.
+The dashboard controls the replay: **Start**, **Stop** (holds the current position),
+**Restart** (from the beginning, with a clean twin) and the speed.
 
-| Step | Code |
+| Task | Command |
 |---|---|
-| 1 Dataset | `common/config.py` (the 16 sensors, periodic, measured rates), `common/data.py` (cleaning) |
-| 2 Replay | `replay/replay.py`: one topic per sensor, schedule `t0 + (T - T0)/speed` |
-| 3 Representation model | `twin/state.py`: Train, TrackSegment, Sensor, Environment, events |
-| 4 Machine learning | `training/train_model.py` (offline), `common/features.py` (shared features), `twin/state.py` (live scoring) |
-| 5 Visualisation | `twin/static/index.html` (map, charts, alerts), `twin/app.py` (websocket) |
-| 6 Docker | `Dockerfile`, `docker-compose.yml`, `mosquitto/mosquitto.conf` |
+| Stop | `Ctrl+C`, then `docker compose down` |
+| Other period or speed | copy `.env.example` to `.env` and edit it |
 
-## How it works
+`.env` settings: `SPEED` (1–20), `START` (`auto`, `begin`, ISO time or epoch seconds), `END`,
+`DURATION` (seconds of data, 0 = to the end), `STARTUP_DELAY`. Without a trained model the twin
+runs without anomaly detection.
 
-**Replay.** All 16 sensors are periodic. The IMU and GPS position (about 40 Hz) are published
-for every CSV row. Slower sensors (altitude, magnetometer, heading, temperature, humidity,
-pressure) repeat their last value in the CSV, so they are published only when the value
-changes. Rows that share one timestamp are spread out (max 25 ms apart). Every message is
-`{"t": <dataset time, epoch s>, "v": <value>}` on `train/<sensor>`. The replay also publishes
-progress and a final summary (messages sent, timing error) on `replay/status`.
+## Repository layout
 
-**Twin model.** Sensor messages update the model; the twin never reads the CSV.
-- *Train*: position, speed (GPS displacement over 6 s), motion state (stopped / accelerating /
-  cruising / braking, must hold 3 s), distance travelled.
-- *TrackSegment*: the route is cut into 1 km segments by distance travelled. Each segment keeps
-  vibration statistics and its share of anomalous windows → pending / normal / elevated / anomalous.
-- *Relations*: Train located_on Segment, Segment next Segment.
-- *Environment and sensors*: last values, age, plausibility check (e.g. pressure outside
-  85–105 kPa and altitude below -100 m are flagged and ignored).
-- *Events*: motion changes, anomaly alerts, data gaps, bad values, drift.
+```
+src/digital_twin/
+  config.py        thresholds and limits          sensors.py     sensor catalogue
+  dataset.py       reads the CSV unchanged        messaging.py   topics and payloads
+  processing/      quality checks, speed, alignment, vibration features
+  replay/          schedule, publisher, initial situation
+  twin/            representation model, MQTT ingest, web API, dashboard (static/)
+  ml/              training and the anomaly model
+tests/             unit and integration tests
+scripts/           offline run and synthetic data generator
+docker/            broker configuration
+docs/              design notes
+```
 
-**Machine learning.** Accelerometer data is cut into 1 s windows; each window gives 7 features
-(RMS, std per axis, peak, kurtosis, speed). An Isolation Forest is trained on the first 35 % of
-the journey only (no labels needed). Windows scoring below the 1 % quantile of the training scores
-are flagged; 2 flagged windows out of the last 3 raise an alert. The replay starts after the
-training period (`START=auto` reads `model/meta.json`), so there is no data leakage.
-The model only judges conditions it has seen: windows faster than 105 % of the top training
-speed are not scored (the twin reports this as an event), and `train_model` prints a warning
-when the training period does not reach the journey's top speed. Choose `--train-frac` so the
-training period includes the normal cruising speeds.
+| Project step | Code |
+|---|---|
+| 1 Dataset | `sensors.py`, `dataset.py` |
+| 2 Replay | `replay/` |
+| 3 Representation model | `twin/entities.py`, `twin/state.py` ([notes](docs/architecture.md)) |
+| 4 Machine learning | `ml/`, `processing/features.py` |
+| 5 Visualisation | `twin/static/`, `twin/api.py` |
+| 6 Docker | `Dockerfile`, `compose.yaml` |
 
-**Drift.** The twin compares the mean anomaly score of the last 300 windows with the training
-period; a shift of more than 1 training standard deviation shows "Drift: DETECTED" and an event.
-Handling: retrain on newer data (`docker compose run --rm train` with a larger `--train-frac`),
-or switch to online retraining.
+## Sensor streams
 
-## Validation (for the report)
+Every sensor has its own topic (`train/<name>`) and every reading is its own message. All sensors
+are **periodic**; none is event based. The dataset logs rows at about 40 Hz and repeats the last
+value of the slower sensors, so those are published only when the logged value changes.
 
-- `http://localhost:8000/api/stats`: messages sent by the replay vs received by the twin per
-  sensor (should be equal), windows scored and flagged, replay timing error.
-- The dashboard shows the timing error (mean, max) of the replay: how late a message was
-  published relative to `t0 + (T - T0)/speed`.
-- Compare the twin with the raw data: the twin's distance at the end vs. the haversine length of
-  the GPS track; flagged segments vs. curves and speed changes on the map.
-- `python -m tests.test_twin_offline data/vibration_raw.csv model` runs the twin without a broker.
+| Topic | Measures | Unit | Changes/s | Published |
+|---|---|---|---|---|
+| `gps/lat`, `gps/lon` | position | deg | 37–39 | every row |
+| `gps/alt` | altitude | m | 9.0 | on change |
+| `imu/accel_x`, `_y`, `_z` | acceleration | mg | 39–40 | every row |
+| `imu/gyro_x`, `_y`, `_z` | rotation | raw | 0.8–3.1 | every row |
+| `mag/x`, `/y`, `/z` | magnetic field | uT | 7.7 | on change |
+| `nav/heading` | heading | deg | 7.9 | on change |
+| `env/temperature` | cabin temperature | C | 2.4 | on change |
+| `env/humidity` | cabin humidity | % | 9.3 | on change |
+| `env/pressure` | air pressure | Pa | 10.2 | on change |
 
-## Test without the real data
+The units `mg` and `uT` are assumptions; the dataset page does not document them.
 
-`python -m tools.make_synthetic_data --minutes 30 --out data/synthetic.csv` creates a synthetic
-file with the same columns and three injected rough track sections. Use it only to check that
-the pipeline runs. It is not a valid project dataset.
+## Replay and messaging
+
+- **Raw data is not modified.** A message is `{"ts": "<timestamp text>", "v": <value text>,
+  "seq": n, "run": id}`, with both texts exactly as in the file. `seq` counts messages per topic so the twin
+  can detect loss.
+- **Timing.** A reading with timestamp `T` is published at `t0 + (T - T0) / speed`. A speed change
+  re-anchors `t0` and `T0` to the current moment, so nothing is skipped.
+- **Order.** The file goes back in time twice near the start. Rows are published in timestamp
+  order (rows with equal timestamps keep their file order).
+- **Delivery.** Sensor readings use MQTT QoS 0; control, status and initial situation use QoS 1.
+  With the Python client, QoS 1 for every reading was too slow for a 10x replay. Loss is prevented
+  by a subscriber that never blocks and a large broker queue, and is detected by `seq` and by the
+  replay's final counts.
+
+| Topic | Content |
+|---|---|
+| `replay/init` (retained) | position and distance at the start of the replayed period |
+| `replay/status` (retained) | state, speed, progress, timing error, final counts |
+| `replay/control` | `{"cmd": "start"}`, `"stop"`, `"restart"`, `{"cmd": "set_speed", "speed": 5}` |
+
+## Incoming data checks
+
+The twin treats the data as unknown until it arrives. Failed readings stay visible (dashboard and
+`/api/stats`) but are not used to derive state: unreadable timestamp or value, timestamp that is
+repeated or goes backwards, value outside its valid range, repeated MQTT delivery. Gaps, lost
+messages and implausible GPS speeds are also counted and reported.
+
+## Performance
+
+Measured on a Windows laptop with Docker Desktop; it depends on what else the machine runs.
+
+| Speed | Result |
+|---|---|
+| 10x (default) | all readings received, twin keeps up, mean timing error a few ms |
+| 20x (maximum) | all readings received, but the twin can fall behind by tens of seconds or more |
+
+The dashboard shows how far the twin is behind. `/api/stats` compares sent and received counts per
+topic after the replay has finished.
+
+## Development
+
+```bash
+python -m venv .venv
+.venv\Scripts\activate          # Linux/macOS: source .venv/bin/activate
+pip install -r requirements.txt -e ".[dev]"
+ruff check . && ruff format --check .
+pytest
+```
+
+The broker test needs a broker of its own:
+
+```bash
+docker run -d --rm -p 18830:1883 -v ./docker/mosquitto.conf:/mosquitto/config/mosquitto.conf:ro eclipse-mosquitto:2
+TEST_MQTT_PORT=18830 pytest -m integration     # PowerShell: $env:TEST_MQTT_PORT=18830; pytest -m integration
+```
+
+Other tools: `python scripts/run_offline.py` runs the twin on the real data without a broker.
+`python scripts/make_synthetic_data.py --out data/synthetic.csv` creates test data with the same
+columns; it is not a valid project dataset.
+
+On Windows, if the Docker build fails with `invalid file request`, OneDrive has marked files as
+online-only links; move the repository outside OneDrive or re-save the file named in the error.
 
 ## Known limits
 
-One journey, one sensor node, no anomaly labels, and the model only knows the speeds and track
-sections of the training period (anything new looks unusual, which is what drift detection
-is for). Units in `common/config.py` (mg, uT) are
-assumptions, the dataset page does not document them. GPS position changes in almost every
-row, so speed is smoothed. Thresholds (`common/config.py`, `--quantile`) need tuning on the
-real data.
-
-Local run without Docker: `pip install -r requirements.txt`, start a broker (`mosquitto`), then
-`python -m training.train_model`, `python -m uvicorn twin.app:app --port 8000`, `python -m replay.replay`.
+- **Track sections with unreliable GPS** are drawn dashed. A 1 km segment crossed faster than
+  350 km/h on average gets no health status, and its neighbours are marked as uncertain.
+  Vibration recorded while the positions lag may still be credited to a segment further back.
+- **GPS speed.** In parts of the recording the positions lag and then catch up. Speeds above
+  320 km/h are rejected and the last plausible speed is shown (about 5 % of the journey). The
+  catch-up cannot be repaired, so speed and motion state can be wrong around those stretches.
+- **Machine learning** has no labelled anomalies, so its accuracy is unknown. It knows only the
+  speeds and track of the training period; the drift indicator is on for the replayed period.
+- One journey and one sensor node. Thresholds are in `config.py` and are not yet validated.

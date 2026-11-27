@@ -1,33 +1,49 @@
-"""Loading and cleaning vibration_raw.csv (used by the replay and the training script)."""
+"""Reading vibration_raw.csv without altering it.
+
+Values and timestamps are kept as the exact text found in the file. Checking whether they make
+sense is the receiver's job (see processing/quality.py). The only thing done here is ordering the
+rows by their own timestamp, which the replay schedule requires.
+"""
+
 import numpy as np
 import pandas as pd
 
-from .config import SENSORS
+from .sensors import SENSORS, PublishMode
 
-ROW_STEP_S = 0.025   # 40 Hz
-
-
-def _spread_duplicates(ts: pd.Series) -> np.ndarray:
-    """Rows that share one timestamp are spread out (max 25 ms apart, always before the
-    next distinct timestamp), so every row gets a unique, increasing time."""
-    k = ts.groupby(ts).cumcount().to_numpy()
-    n = ts.groupby(ts).transform("size").to_numpy()
-    uniq = ts.drop_duplicates().to_numpy()
-    nxt = pd.Series(np.append(uniq[1:], np.nan), index=uniq)
-    gap = ts.map(nxt).to_numpy() - ts.to_numpy()
-    step = np.where(np.isnan(gap), ROW_STEP_S, np.minimum(ROW_STEP_S, gap / n))
-    return ts.to_numpy() + k * step
+TIMESTAMP_COLUMN = "TIMESTAMP"
+EPOCH_COLUMN = "t"  # parsed TIMESTAMP, only used for scheduling
 
 
-def load_clean(path: str) -> pd.DataFrame:
-    """Return a DataFrame with column `t` (epoch seconds, unique and increasing) plus one
-    column per sensor (CSV column names). LUMINOSITY (always 0) is not loaded."""
-    cols = ["TIMESTAMP"] + [s.column for s in SENSORS]
-    df = pd.read_csv(path, usecols=cols)
-    ts = pd.to_datetime(df["TIMESTAMP"], utc=True, format="ISO8601")
-    sec = (ts - pd.Timestamp("1970-01-01", tz="UTC")).dt.total_seconds()
-    df = df.drop(columns="TIMESTAMP")
-    df.insert(0, "ts", sec.to_numpy())
-    df = df.dropna(subset=["ts"]).sort_values("ts", kind="stable").reset_index(drop=True)
-    df.insert(0, "t", _spread_duplicates(df["ts"]))
-    return df.drop(columns="ts")
+def load_raw(path: str) -> pd.DataFrame:
+    """Rows in timestamp order (stable, so equal timestamps keep their file order).
+
+    Columns: `t` (epoch seconds), TIMESTAMP and one text column per sensor.
+    `df.attrs["out_of_order_rows"]` counts rows that go back in time in the file.
+    """
+    columns = [TIMESTAMP_COLUMN] + [sensor.column for sensor in SENSORS]
+    df = pd.read_csv(path, usecols=columns, dtype=str, keep_default_na=False)
+    stamps = pd.to_datetime(df[TIMESTAMP_COLUMN], utc=True, format="ISO8601")
+    epoch = (stamps - pd.Timestamp("1970-01-01", tz="UTC")).dt.total_seconds().to_numpy()
+    df.insert(0, EPOCH_COLUMN, epoch)
+    backwards = int((np.diff(epoch) < 0).sum())
+    df = df.sort_values(EPOCH_COLUMN, kind="stable").reset_index(drop=True)
+    df.attrs["out_of_order_rows"] = backwards
+    return df
+
+
+def numeric(df: pd.DataFrame, column: str) -> np.ndarray:
+    """A sensor column as floats; text that is not a number becomes NaN."""
+    return pd.to_numeric(df[column], errors="coerce").to_numpy(dtype=float)
+
+
+def publish_mask(df: pd.DataFrame) -> np.ndarray:
+    """(rows, sensors) booleans: which cells become a message.
+
+    Empty cells are never sent. Slow sensors are sent only when the logged text changes.
+    """
+    values = df[[sensor.column for sensor in SENSORS]].to_numpy(dtype=object)
+    mask = (values != "").astype(bool)
+    for j, sensor in enumerate(SENSORS):
+        if sensor.mode is PublishMode.ON_CHANGE and len(df) > 1:
+            mask[1:, j] &= (values[1:, j] != values[:-1, j]).astype(bool)
+    return mask

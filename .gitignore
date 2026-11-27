@@ -1,8 +1,20 @@
+# data and trained models are not committed
 data/*
 !data/.gitkeep
 model/*
 !model/.gitkeep
+
+# Python
 __pycache__/
-*.pyc
+*.py[cod]
+*.egg-info/
+build/
+dist/
 .venv/
+.pytest_cache/
+.ruff_cache/
+
+# local settings and OS files
+.env
 .DS_Store
+desktop.ini
