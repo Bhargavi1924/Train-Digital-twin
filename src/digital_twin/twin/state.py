@@ -46,6 +46,7 @@ INVALID_VALUE = {Issue.BAD_VALUE, Issue.OUT_OF_RANGE}
 class _PendingWindow:
     window: Window
     segment: TrackSegment | None
+    position: tuple[float | None, float | None]  # where the train was when the window ended
 
 
 class TwinState:
@@ -81,6 +82,8 @@ class TwinState:
         self._recent_flags: deque[bool] = deque(maxlen=ALERT_WINDOW_COUNT)
         self._scores: deque[float] = deque(maxlen=DRIFT_WINDOWS)
         self._last_alert_t = float("-inf")
+        self.alerts: list[dict] = []  # places on the route where vibration raised an alert
+        self._alert_version = 0
         self._out_of_range = False  # speed above what the model was trained on
         self._initialised = False
         self._last_motion_eval: float | None = None
@@ -168,7 +171,8 @@ class TwinState:
                 if sample:
                     window = self.features.add_accel(checked.t, *(sample[n] for n in ACCEL_NAMES))
                     if window:
-                        self._pending.append(_PendingWindow(window, self.current))
+                        position = (self.train.lat, self.train.lon)
+                        self._pending.append(_PendingWindow(window, self.current, position))
             elif name == "nav/heading":
                 self.train.heading = checked.value
 
@@ -330,6 +334,8 @@ class TwinState:
         self.win_total += 1
         self.flag_total += int(flagged)
         self._recent_flags.append(flagged)
+        # every one of the last windows unusual: a sustained event, shown as more serious
+        sustained = sum(self._recent_flags) == ALERT_WINDOW_COUNT
         if (
             flagged
             and sum(self._recent_flags) >= ALERT_MIN_FLAGS
@@ -337,8 +343,10 @@ class TwinState:
         ):
             self._last_alert_t = window.t1
             note = ""
+            self._add_alert(item, rms)
             if segment is not None:
-                segment.alerts += 1
+                segment.add_alert()
+                self._touch(segment)
                 if segment.gps_unreliable or segment.location_uncertain:
                     note = ", location uncertain"
             self._event(
@@ -347,7 +355,39 @@ class TwinState:
                 f"Abnormal vibration in segment {segment.id if segment else '?'} "
                 f"(RMS {rms:.0f} mg at {window.speed_kmh:.0f} km/h){note}",
             )
+        if sustained:
+            self._escalate_alert(window.t1)
         self._update_drift(window.t1, score)
+
+    def _add_alert(self, item: _PendingWindow, rms: float) -> None:
+        lat, lon = item.position
+        if lat is None:
+            return
+        self._alert_version += 1
+        self.alerts.append(
+            {
+                "id": len(self.alerts) + 1,
+                "version": self._alert_version,
+                "t": item.window.t1,
+                "clock": format_utc(item.window.t1),
+                "lat": lat,
+                "lon": lon,
+                "rms": round(rms, 1),
+                "speed_kmh": round(item.window.speed_kmh, 1),
+                "seg": item.segment.id if item.segment else None,
+                "severity": "warning",
+            }
+        )
+
+    def _escalate_alert(self, t: float) -> None:
+        """The latest alert turns serious if its vibration goes on."""
+        if not self.alerts:
+            return
+        alert = self.alerts[-1]
+        if alert["severity"] == "warning" and t - alert["t"] < ALERT_COOLDOWN_S:
+            self._alert_version += 1
+            alert.update(severity="serious", version=self._alert_version)
+            self._event(t, "anomaly", f"Sustained abnormal vibration in segment {alert['seg']}")
 
     def _update_drift(self, t: float, score: float) -> None:
         """Has the score distribution moved away from the training data?"""
@@ -421,7 +461,9 @@ class TwinState:
                 segments = list(self.segments.values())
                 windows = list(self.windows)[-300:]
                 events = list(self.events)[-100:]
+                alerts = self.alerts
             else:
+                alerts = [a for a in self.alerts if a["version"] > cursor["alert"]]
                 segments = [s for s in self.segments.values() if s.version > cursor["segment"]]
                 windows = [w for w in self.windows if w["seq"] > cursor["window"]]
                 events = [e for e in self.events if e["seq"] > cursor["event"]]
@@ -429,10 +471,12 @@ class TwinState:
                 "segment": self._segment_version,
                 "window": self._window_seq,
                 "event": self._event_seq,
+                "alert": self._alert_version,
             }
             changes = {
                 "segments": [s.to_dict() for s in segments],
                 "windows": windows,
+                "alerts": [dict(a) for a in alerts],
                 "events": [
                     dict(e, clock="-" if e["t"] is None else format_utc(e["t"])) for e in events
                 ],

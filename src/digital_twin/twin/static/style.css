@@ -45,6 +45,9 @@ tr.stale td { color:var(--bad); }
 .legend i.anomalous { background:var(--anomalous); }
 .legend i.gps_unreliable { background:repeating-linear-gradient(90deg,
                            var(--gps_unreliable) 0 4px, transparent 4px 8px); }
+.legend i.ring { width:14px; height:14px; border-radius:50%; border:3px solid; }
+.legend i.ring.warning { border-color:var(--elevated); }
+.legend i.ring.serious { border-color:var(--anomalous); }
 .legend i.uncertain { background:var(--normal); opacity:.4; }
 .controls button { margin:0 4px 4px 0; padding:4px 10px; border-radius:8px; border:1px solid var(--line);
                 background:var(--card); color:var(--ink); cursor:pointer; font:inherit; }

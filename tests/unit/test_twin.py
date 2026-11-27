@@ -223,3 +223,24 @@ def test_leftover_messages_of_an_earlier_run_are_ignored():
 
     state.handle("env/temperature", {**reading, "seq": 1, "run": "b"})
     assert state.msg_count == 1
+
+
+def test_a_short_burst_in_a_long_segment_turns_it_elevated_and_leaves_a_circle():
+    state = TwinState(FakeModel())
+    # 2 s of 100: far below the 10 % share, as when the train is slow
+    feed(state, 100, rough=lambda s: 5 <= s < 7, position=lambda s: 8 * s)
+
+    assert state.segments[0].anomalous / state.segments[0].scored < 0.10
+    assert state.segments[0].state is Health.ELEVATED
+    (alert,) = state.delta()[0]["alerts"]
+    assert alert["severity"] == "warning" and alert["seg"] == 0
+    assert alert["lat"] == pytest.approx(40.0 + 8 * 7 / METRES_PER_DEGREE, abs=1e-4)
+
+
+def test_an_alert_becomes_serious_when_the_vibration_goes_on():
+    state = TwinState(FakeModel())
+    feed(state, 20, rough=lambda s: 5 <= s < 10)
+    changes, cursor = state.delta()
+
+    assert [a["severity"] for a in changes["alerts"]] == ["serious"]
+    assert state.delta(cursor)[0]["alerts"] == []  # unchanged alerts are not sent again

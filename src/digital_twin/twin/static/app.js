@@ -28,6 +28,7 @@ const trainMarker = L.circleMarker([0, 0], {
 let trainOnMap = false;
 
 function applySegment(segment) {
+  segments[segment.id] = segment;
   const unreliable = segment.state === "gps_unreliable";
   const style = {
     color: css(`--${segment.state}`),
@@ -53,6 +54,34 @@ function applySegment(segment) {
     `windows scored ${segment.n_scored} of ${segment.n}, anomalous ${segment.n_anom}<br>` +
     `RMS mean ${segment.rms_mean} / max ${segment.rms_max} mg<br>` +
     `average speed ${segment.speed_kmh} km/h`);
+}
+
+// ---- alert circles ------------------------------------------------------------------------
+const segments = {};
+const alertMarkers = {};
+
+function describeAlert(alert) {
+  const segment = segments[alert.seg];
+  const uncertain = segment &&
+    (segment.state === "gps_unreliable" || segment.location_uncertain);
+  return `<b>${alert.severity === "serious" ? "Serious: sustained" : "Unusual"} vibration</b><br>` +
+    `${alert.clock} UTC, segment ${alert.seg}<br>` +
+    `RMS ${alert.rms} mg at ${alert.speed_kmh} km/h` +
+    (uncertain ? "<br><b>GPS unreliable here: location uncertain</b>" : "");
+}
+
+function applyAlert(alert) {
+  const color = css(alert.severity === "serious" ? "--anomalous" : "--elevated");
+  let marker = alertMarkers[alert.id];
+  if (!marker) {
+    marker = alertMarkers[alert.id] = L.circleMarker([alert.lat, alert.lon], {
+      radius: 14, weight: 3, fillOpacity: 0.12,
+    }).addTo(map);
+    marker.bindTooltip(() => describeAlert(alert));
+  } else {
+    marker.unbindTooltip().bindTooltip(() => describeAlert(alert));
+  }
+  marker.setStyle({ color, fillColor: color });
 }
 
 // ---- charts -----------------------------------------------------------------------------
@@ -259,6 +288,7 @@ function connect() {
     }
     applyState(message.state);
     message.segments.forEach(applySegment);
+    message.alerts.forEach(applyAlert);
     message.windows.forEach(pushWindow);
     message.events.forEach(pushEvent);
     rmsChart.update("none");

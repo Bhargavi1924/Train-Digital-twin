@@ -63,6 +63,10 @@ class TrackSegment:
             self.anomalous += int(flagged)
         self.state = self._health()
 
+    def add_alert(self) -> None:
+        self.alerts += 1
+        self.state = self._health()
+
     def mark_gps_unreliable(self) -> None:
         self.gps_unreliable = True
         self.state = self._health()
@@ -70,14 +74,14 @@ class TrackSegment:
     def _health(self) -> Health:
         if self.gps_unreliable:
             return Health.GPS_UNRELIABLE
-        if self.scored < MIN_SCORED_WINDOWS:
-            return Health.PENDING
-        rate = self.anomalous / self.scored
-        if rate >= ANOMALOUS_RATE and self.anomalous >= 2:
+        rate = self.anomalous / max(self.scored, 1)
+        enough = self.scored >= MIN_SCORED_WINDOWS
+        if enough and rate >= ANOMALOUS_RATE and self.anomalous >= 2:
             return Health.ANOMALOUS
-        if rate >= ELEVATED_RATE and self.anomalous >= 1:
+        # an alert counts however long the train spent here: at low speed the share is diluted
+        if self.alerts or (enough and rate >= ELEVATED_RATE and self.anomalous >= 1):
             return Health.ELEVATED
-        return Health.NORMAL
+        return Health.NORMAL if enough else Health.PENDING
 
     def to_dict(self) -> dict:
         n = max(self.windows, 1)

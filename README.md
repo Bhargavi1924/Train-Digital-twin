@@ -49,7 +49,7 @@ src/digital_twin/
   twin/            representation model, MQTT ingest, web API, dashboard (static/)
   ml/              training and the anomaly model
 tests/             unit and integration tests
-scripts/           offline run and synthetic data generator
+scripts/           offline run of the twin
 docker/            broker configuration
 docs/              design notes
 ```
@@ -139,9 +139,7 @@ docker run -d --rm -p 18830:1883 -v ./docker/mosquitto.conf:/mosquitto/config/mo
 TEST_MQTT_PORT=18830 pytest -m integration     # PowerShell: $env:TEST_MQTT_PORT=18830; pytest -m integration
 ```
 
-Other tools: `python scripts/run_offline.py` runs the twin on the real data without a broker.
-`python scripts/make_synthetic_data.py --out data/synthetic.csv` creates test data with the same
-columns; it is not a valid project dataset.
+`python scripts/run_offline.py` runs the twin on the real data without a broker.
 
 On Windows, if the Docker build fails with `invalid file request`, OneDrive has marked files as
 online-only links; move the repository outside OneDrive or re-save the file named in the error.
