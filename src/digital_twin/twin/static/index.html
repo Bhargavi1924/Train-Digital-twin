@@ -12,65 +12,113 @@
 </head>
 <body>
 <header>
-  <h1>Train Track Digital Twin</h1>
+  <h1>Train Digital Twin <span>Madrid &rarr; Barcelona</span></h1>
   <span class="chip" id="clock">waiting for replay ...</span>
   <span class="chip" id="mlchip">ML: ?</span>
   <span class="chip" id="drift">Drift: -</span>
   <span class="chip" id="conn">connecting</span>
 </header>
+
 <main>
-  <section class="card">
-    <h2>Route and track health</h2>
-    <div id="map"></div>
-    <div class="legend">
-      <span><i class="pending"></i>not enough data</span>
-      <span><i class="normal"></i>normal</span>
-      <span><i class="elevated"></i>elevated vibration</span>
-      <span><i class="anomalous"></i>anomalous</span>
-      <span><i class="gps_unreliable"></i>GPS unreliable</span>
-      <span><i class="uncertain"></i>faded: location uncertain</span>
-      <span><i class="ring warning"></i>alert</span>
-      <span><i class="ring serious"></i>serious alert (3 s in a row)</span>
+  <section class="panel map-panel">
+    <div class="panel-head">
+      <h2>Route</h2>
       <label><input type="checkbox" id="follow" checked> follow train</label>
     </div>
-  </section>
-  <section style="display:flex;flex-direction:column;gap:14px;min-width:0">
-    <div class="card">
-      <h2>Train</h2>
-      <div class="kpis">
-        <div class="kpi"><b id="k-speed">-</b><span id="k-speed-label">speed km/h</span></div>
-        <div class="kpi"><b id="k-state">-</b><span>motion state</span></div>
-        <div class="kpi"><b id="k-seg">-</b><span>segment (1 km)</span></div>
-        <div class="kpi"><b id="k-dist">-</b><span>distance km</span></div>
+    <div class="map-wrap">
+      <div id="map"></div>
+      <div class="box train-box">
+        <h3>Train</h3>
+        <dl>
+          <dt>Position</dt><dd id="k-pos">-</dd>
+          <dt id="k-speed-label">Speed</dt><dd id="k-speed">-</dd>
+          <dt>Motion</dt><dd id="k-state">-</dd>
+          <dt>Altitude</dt><dd id="k-alt">-</dd>
+          <dt>Distance</dt><dd id="k-dist">-</dd>
+        </dl>
       </div>
     </div>
-    <div class="card">
-      <h2>Replay</h2>
-      <div class="controls" id="controls">
-        <button type="button" data-action="start">&#9654; Start</button>
-        <button type="button" data-action="stop">&#9632; Stop</button>
-        <button type="button" data-action="restart">&#8635; Restart</button>
-      </div>
-      <div class="controls" id="speed"><span class="muted">speed</span></div>
-      <div class="bar"><div id="prog"></div></div>
-      <div class="muted" id="replay">-</div>
-    </div>
-    <div class="card"><h2>Vibration RMS per second (mg)</h2><canvas id="c-rms"></canvas></div>
-    <div class="card"><h2>Anomaly score (lower = more abnormal)</h2><canvas id="c-score"></canvas></div>
-    <div class="card"><h2>Alerts and events</h2><ul class="events" id="events"></ul></div>
-  </section>
-  <section class="card span2">
-    <div class="cols">
-      <div>
-        <h2>Cabin environment</h2>
-        <table id="env"></table>
-      </div>
-      <div style="grid-column:span 2">
-        <h2>Sensors (raw values; red = continuous sensor with no recent update)</h2>
-        <table id="sensors"></table>
-      </div>
+    <div class="legend">
+      <span><i class="line normal"></i>normal</span>
+      <span><i class="line elevated"></i>elevated</span>
+      <span><i class="line anomalous"></i>anomalous</span>
+      <span><i class="line gps_unreliable"></i>GPS unreliable</span>
+      <span><i class="line uncertain"></i>location uncertain</span>
+      <span><i class="line pending"></i>not enough data</span>
+      <span><i class="ring warning"></i>alarm</span>
+      <span><i class="ring serious"></i>serious alarm</span>
+      <span><i class="dot stop"></i>train stop</span>
     </div>
   </section>
+
+  <div class="gauges">
+    <section class="panel">
+      <h2>Speed</h2>
+      <div class="gauge" id="g-speed"></div>
+    </section>
+    <section class="panel">
+      <h2>Vibration now</h2>
+      <div class="gauge" id="g-vibration"></div>
+    </section>
+  </div>
+
+  <section class="panel charts">
+    <h2>Real-time view</h2>
+    <h3>Vibration RMS (mg)</h3><div class="chart"><canvas id="c-rms"></canvas></div>
+    <h3>Anomaly score (below the dashed line is unusual)</h3><div class="chart"><canvas id="c-score"></canvas></div>
+    <h3>Speed (km/h)</h3><div class="chart"><canvas id="c-speed"></canvas></div>
+  </section>
+
+  <div class="bottom">
+    <section class="panel">
+      <h2>Track section</h2>
+      <dl class="params">
+        <dt>Section</dt><dd id="s-id">-</dd>
+        <dt>Vibration level (mean)</dt><dd id="s-rms">-</dd>
+        <dt>Curve or straight</dt><dd id="s-shape">-</dd>
+        <dt>Health status</dt><dd id="s-health">-</dd>
+      </dl>
+    </section>
+    <section class="panel">
+      <h2>Cabin</h2>
+      <dl class="params">
+        <dt>Temperature</dt><dd id="e-temperature">-</dd>
+        <dt>Humidity</dt><dd id="e-humidity">-</dd>
+        <dt>Pressure</dt><dd id="e-pressure">-</dd>
+      </dl>
+    </section>
+    <section class="panel">
+      <h2>Route health</h2>
+      <dl class="params counts">
+        <dt><i class="dot normal"></i>Normal</dt><dd id="n-normal">0</dd>
+        <dt><i class="dot elevated"></i>Elevated</dt><dd id="n-elevated">0</dd>
+        <dt><i class="dot anomalous"></i>Anomalous</dt><dd id="n-anomalous">0</dd>
+      </dl>
+    </section>
+    <section class="panel alarms">
+      <h2>Alarms <span class="badge" id="alarm-count">0</span></h2>
+      <ul id="alarms"></ul>
+      <p class="muted" id="no-alarms">No alarms so far.</p>
+    </section>
+  </div>
 </main>
+
+<footer>
+  <section class="panel replay">
+    <h2>Replay</h2>
+    <div class="controls" id="controls">
+      <button type="button" data-action="start">&#9654; Start</button>
+      <button type="button" data-action="stop">&#9632; Stop</button>
+      <button type="button" data-action="restart">&#8635; Restart</button>
+    </div>
+    <div class="controls" id="speed"><span class="muted">speed</span></div>
+    <div class="bar"><div id="prog"></div></div>
+    <div class="muted" id="replay">-</div>
+  </section>
+  <details class="panel">
+    <summary>Sensor readings and data checks</summary>
+    <table id="sensors"></table>
+  </details>
+</footer>
 </body>
 </html>

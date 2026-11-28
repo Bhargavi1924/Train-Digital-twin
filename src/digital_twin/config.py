@@ -22,12 +22,17 @@ WINDOW_S = 1.0
 MIN_WINDOW_SAMPLES = 20  # windows with fewer samples are dropped (data gaps)
 
 # ---- representation model -------------------------------------------------------------------
-SEGMENT_LEN_M = 1000.0
+SEGMENT_LEN_M = 2000.0
 # A segment crossed faster than this on average has positions that jumped, so its vibration cannot
 # be located. A little above MAX_SPEED_KMH because positions arrive in steps.
 SEGMENT_MAX_SPEED_KMH = 350.0
 SEGMENT_PATH_STEP_M = 100.0  # spacing of the points drawn on the map
 STOP_SPEED_MS = 1.0
+# A stop is recorded when the position stays this close for this long. GPS wanders by tens of
+# metres at standstill, so the speed estimate alone does not reach zero.
+STOP_RADIUS_M = 100.0
+STOP_MIN_S = 20.0
+CURVE_BEARING_CHANGE_DEG = 10.0  # a segment turning more than this is a curve, else straight
 ACCEL_WINDOW_S = 30.0  # shorter windows make GPS jitter flip the motion state
 ACCEL_THRESHOLD_MS2 = 0.15
 MOTION_HOLD_COUNT = 5  # a new motion state must be seen this many times (once per second)

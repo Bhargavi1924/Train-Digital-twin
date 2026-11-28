@@ -146,7 +146,7 @@ online-only links; move the repository outside OneDrive or re-save the file name
 
 ## Known limits
 
-- **Track sections with unreliable GPS** are drawn dashed. A 1 km segment crossed faster than
+- **Track sections with unreliable GPS** are drawn dashed. A 2 km segment crossed faster than
   350 km/h on average gets no health status, and its neighbours are marked as uncertain.
   Vibration recorded while the positions lag may still be credited to a segment further back.
 - **GPS speed.** In parts of the recording the positions lag and then catch up. Speeds above

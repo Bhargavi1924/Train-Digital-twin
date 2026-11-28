@@ -21,7 +21,7 @@ batches every 20 ms and scores the finished vibration windows in one model call.
 |---|---|---|
 | Train | position, speed, speed reliability, motion state, distance, current segment | `gps/lat`, `gps/lon` |
 | Train | altitude, heading | `gps/alt`, `nav/heading` |
-| Track segment (1 km) | path, vibration RMS, speed, windows scored and flagged, health | `imu/accel_*` with position |
+| Track segment (2 km) | path, vibration RMS, speed, windows scored and flagged, health | `imu/accel_*` with position |
 | Cabin environment | temperature, humidity, pressure, validity | `env/*` |
 | Sensor | last raw value, age, failed checks | every topic |
 
@@ -39,6 +39,9 @@ counted in kilometres from Madrid).
 - A segment with an alert is at least *elevated*, whatever its share of flagged windows.
 - Alert: a point on the route (shown as a circle). It starts as a warning and becomes serious when
   all of the last 3 windows are flagged.
+
+**Stops.** The position staying within 100 m for 20 s or more. **Shape.** A segment is a curve if
+its direction changes by more than 10 degrees, otherwise straight; unknown if the GPS is unreliable.
 
 **Events.** Motion state change, anomaly alert (2 of the last 3 windows flagged, at most one per
 10 s), data gap, failed data check, drift on or off.

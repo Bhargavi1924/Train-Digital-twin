@@ -8,12 +8,18 @@ from fastapi.testclient import TestClient
 from conftest import HZ, SPEED_MS
 from digital_twin.messaging import INIT_TOPIC, STATUS_TOPIC
 from digital_twin.twin.api import create_app
-from digital_twin.twin.entities import Health
+from digital_twin.twin.entities import Health, TrackSegment
 from digital_twin.twin.service import TwinService
 from digital_twin.twin.state import TwinState
 
 METRES_PER_DEGREE = 111_195
 START = 1_747_206_000.0  # 2025-05-14T07:00:00Z
+
+
+@pytest.fixture(autouse=True)
+def one_km_segments(monkeypatch):
+    monkeypatch.setattr("digital_twin.twin.state.SEGMENT_LEN_M", 1000.0)
+    monkeypatch.setattr("digital_twin.twin.entities.CURVE_BEARING_CHANGE_DEG", 5.0)
 
 
 class FakeModel:
@@ -244,3 +250,22 @@ def test_an_alert_becomes_serious_when_the_vibration_goes_on():
 
     assert [a["severity"] for a in changes["alerts"]] == ["serious"]
     assert state.delta(cursor)[0]["alerts"] == []  # unchanged alerts are not sent again
+
+
+def test_standing_still_is_recorded_as_one_stop():
+    state = TwinState()
+    # drive 20 s, stand 40 s, drive on
+    feed(state, 90, position=lambda s: 50 * min(s, 20) + 50 * max(s - 60, 0))
+
+    (stop,) = state.delta()[0]["stops"]
+    assert stop["duration_s"] >= 35
+    assert stop["lat"] == pytest.approx(40.0 + 1000 / METRES_PER_DEGREE, abs=1e-3)
+
+
+def test_a_segment_is_a_curve_when_its_direction_changes():
+    north = [[40.0 + i * 0.001, -3.0] for i in range(8)]
+    bend = north[:4] + [[40.003 + i * 0.001, -3.0 + i * 0.001] for i in range(1, 5)]
+
+    assert TrackSegment(0, north).shape == "straight"
+    assert TrackSegment(0, bend).shape == "curve"
+    assert TrackSegment(0, north[:3]).shape is None

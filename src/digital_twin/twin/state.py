@@ -26,6 +26,8 @@ from ..config import (
     SEGMENT_PATH_STEP_M,
     SPEED_RANGE_MARGIN,
     STALE_SENSOR_S,
+    STOP_MIN_S,
+    STOP_RADIUS_M,
 )
 from ..messaging import sensor_topic
 from ..ml.model import AnomalyModel
@@ -84,6 +86,10 @@ class TwinState:
         self._last_alert_t = float("-inf")
         self.alerts: list[dict] = []  # places on the route where vibration raised an alert
         self._alert_version = 0
+        self.stops: list[dict] = []  # places where the train (nearly) stood still
+        self._stop_version = 0
+        self._anchor: tuple[float, float, float] | None = None  # time and place being held
+        self._stop: dict | None = None
         self._out_of_range = False  # speed above what the model was trained on
         self._initialised = False
         self._last_motion_eval: float | None = None
@@ -213,6 +219,7 @@ class TwinState:
         train.speed_reliable = speed.reliable
         train.distance_km = round(speed.cum_m / 1000, 3)
         self._locate(t, lat, lon, speed.cum_m)
+        self._detect_stop(t, lat, lon)
         self._evaluate_motion(t, speed)
 
     def _locate(self, t: float, lat: float, lon: float, distance_m: float) -> None:
@@ -253,6 +260,27 @@ class TwinState:
                 f"GPS unreliable from segment {segment.id}: positions jump, "
                 "vibration there cannot be located",
             )
+
+    def _detect_stop(self, t: float, lat: float, lon: float) -> None:
+        anchor = self._anchor
+        if anchor is None or haversine_m(anchor[1], anchor[2], lat, lon) > STOP_RADIUS_M:
+            self._anchor, self._stop = (t, lat, lon), None
+            return
+        duration = int(t - anchor[0])
+        if duration < STOP_MIN_S:
+            return
+        if self._stop is None:
+            self._stop = {
+                "id": len(self.stops) + 1,
+                "clock": format_utc(anchor[0]),
+                "lat": anchor[1],
+                "lon": anchor[2],
+                "duration_s": 0,
+            }
+            self.stops.append(self._stop)
+        if duration > self._stop["duration_s"]:
+            self._stop_version += 1
+            self._stop.update(duration_s=duration, version=self._stop_version)
 
     def _evaluate_motion(self, t: float, speed: SpeedEstimator) -> None:
         if not speed.ready or not speed.reliable:
@@ -462,7 +490,9 @@ class TwinState:
                 windows = list(self.windows)[-300:]
                 events = list(self.events)[-100:]
                 alerts = self.alerts
+                stops = self.stops
             else:
+                stops = [x for x in self.stops if x["version"] > cursor["stop"]]
                 alerts = [a for a in self.alerts if a["version"] > cursor["alert"]]
                 segments = [s for s in self.segments.values() if s.version > cursor["segment"]]
                 windows = [w for w in self.windows if w["seq"] > cursor["window"]]
@@ -472,11 +502,13 @@ class TwinState:
                 "window": self._window_seq,
                 "event": self._event_seq,
                 "alert": self._alert_version,
+                "stop": self._stop_version,
             }
             changes = {
                 "segments": [s.to_dict() for s in segments],
                 "windows": windows,
                 "alerts": [dict(a) for a in alerts],
+                "stops": [dict(x) for x in stops],
                 "events": [
                     dict(e, clock="-" if e["t"] is None else format_utc(e["t"])) for e in events
                 ],

@@ -1,14 +1,20 @@
 """Entities of the representation model.
 
 Train         position, speed, motion state, distance travelled, current track segment
-TrackSegment  1 km piece of the route: vibration statistics, share of anomalous windows, health
+TrackSegment  2 km piece of the route: vibration statistics, share of anomalous windows, health
 Relations     Train --located_on--> TrackSegment --next--> TrackSegment
 """
 
 from dataclasses import asdict, dataclass, field
 from enum import StrEnum
 
-from ..config import ANOMALOUS_RATE, ELEVATED_RATE, MIN_SCORED_WINDOWS
+from ..config import (
+    ANOMALOUS_RATE,
+    CURVE_BEARING_CHANGE_DEG,
+    ELEVATED_RATE,
+    MIN_SCORED_WINDOWS,
+)
+from ..processing.geo import bearing_deg
 
 
 class Health(StrEnum):
@@ -83,6 +89,19 @@ class TrackSegment:
             return Health.ELEVATED
         return Health.NORMAL if enough else Health.PENDING
 
+    @property
+    def shape(self) -> str | None:
+        """ "curve" or "straight", from the change of direction along the path.
+
+        None while the path is too short, or when the positions cannot be trusted.
+        """
+        path = self.path
+        if self.gps_unreliable or len(path) < 6:
+            return None
+        change = bearing_deg(*path[-3], *path[-1]) - bearing_deg(*path[0], *path[2])
+        change = abs((change + 180) % 360 - 180)
+        return "curve" if change > CURVE_BEARING_CHANGE_DEG else "straight"
+
     def to_dict(self) -> dict:
         n = max(self.windows, 1)
         return {
@@ -97,5 +116,6 @@ class TrackSegment:
             "speed_kmh": round(self.speed_sum / n, 1),
             "gps_speed_kmh": None if self.gps_speed_kmh is None else round(self.gps_speed_kmh),
             "location_uncertain": self.location_uncertain,
+            "shape": self.shape,
             "path": self.path,
         }
