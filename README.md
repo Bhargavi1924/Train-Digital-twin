@@ -32,11 +32,12 @@ The dashboard controls the replay: **Start**, **Stop** (holds the current positi
 | Task | Command |
 |---|---|
 | Stop | `Ctrl+C`, then `docker compose down` |
-| Other period or speed | copy `.env.example` to `.env` and edit it |
+| Other period or speed | create a `.env` file next to `compose.yaml`, see below |
 
 `.env` settings: `SPEED` (1–20), `START` (`auto`, `begin`, ISO time or epoch seconds), `END`,
 `DURATION` (seconds of data, 0 = to the end), `STARTUP_DELAY`. Without a trained model the twin
-runs without anomaly detection.
+runs without anomaly detection. With one, the replay refuses to start inside its training period.
+After updating the code, train again before starting.
 
 ## Repository layout
 
@@ -47,9 +48,8 @@ src/digital_twin/
   processing/      quality checks, speed, alignment, vibration features
   replay/          schedule, publisher, initial situation
   twin/            representation model, MQTT ingest, web API, dashboard (static/)
-  ml/              training and the anomaly model
+  ml/              training, evaluation and the anomaly model
 tests/             unit and integration tests
-scripts/           offline run of the twin
 docker/            broker configuration
 docs/              design notes
 ```
@@ -59,7 +59,7 @@ docs/              design notes
 | 1 Dataset | `sensors.py`, `dataset.py` |
 | 2 Replay | `replay/` |
 | 3 Representation model | `twin/entities.py`, `twin/state.py` ([notes](docs/architecture.md)) |
-| 4 Machine learning | `ml/`, `processing/features.py` |
+| 4 Machine learning | `ml/`, `processing/features.py` ([validation](docs/validation.md)) |
 | 5 Visualisation | `twin/static/`, `twin/api.py` |
 | 6 Docker | `Dockerfile`, `compose.yaml` |
 
@@ -110,6 +110,16 @@ The twin treats the data as unknown until it arrives. Failed readings stay visib
 repeated or goes backwards, value outside its valid range, repeated MQTT delivery. Gaps, lost
 messages and implausible GPS speeds are also counted and reported.
 
+## Anomaly detection
+
+The model learns what vibration looks like in the first 50 minutes of the journey and is then
+frozen. During the replay it flags seconds that are unlike that, saying why (too strong, or an
+unusual pattern across the three axes). While the sensor itself is being moved, nothing is judged.
+Click an alarm or a track section on the dashboard to see the evidence. The **Model reliability**
+panel warns when vibration has drifted from training; its details show
+which features moved away from training. `python -m digital_twin.ml.evaluate --replay-report`
+compares methods and describes the result; see [docs/validation.md](docs/validation.md).
+
 ## Performance
 
 Measured on a Windows laptop with Docker Desktop; it depends on what else the machine runs.
@@ -139,8 +149,6 @@ docker run -d --rm -p 18830:1883 -v ./docker/mosquitto.conf:/mosquitto/config/mo
 TEST_MQTT_PORT=18830 pytest -m integration     # PowerShell: $env:TEST_MQTT_PORT=18830; pytest -m integration
 ```
 
-`python scripts/run_offline.py` runs the twin on the real data without a broker.
-
 On Windows, if the Docker build fails with `invalid file request`, OneDrive has marked files as
 online-only links; move the repository outside OneDrive or re-save the file named in the error.
 
@@ -152,6 +160,6 @@ online-only links; move the repository outside OneDrive or re-save the file name
 - **GPS speed.** In parts of the recording the positions lag and then catch up. Speeds above
   320 km/h are rejected and the last plausible speed is shown (about 5 % of the journey). The
   catch-up cannot be repaired, so speed and motion state can be wrong around those stretches.
-- **Machine learning** has no labelled anomalies, so its accuracy is unknown. It knows only the
-  speeds and track of the training period; the drift indicator is on for the replayed period.
+- **Machine learning** has no labelled anomalies, so its accuracy on real defects is unknown. It
+  knows only the first 50 minutes, and mostly misses small increases in vibration.
 - One journey and one sensor node. Thresholds are in `config.py` and are not yet validated.

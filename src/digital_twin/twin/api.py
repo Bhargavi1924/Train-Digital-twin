@@ -1,12 +1,13 @@
 """HTTP and websocket API of the twin; serves the dashboard."""
 
 import asyncio
+import hashlib
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Literal
 
 from fastapi import FastAPI, HTTPException, Response, WebSocket, WebSocketDisconnect
-from fastapi.responses import FileResponse
+from fastapi.responses import HTMLResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
@@ -16,6 +17,16 @@ from .service import TwinService
 STATIC = Path(__file__).parent / "static"
 PUSH_EVERY_S = 0.25
 ONLINE_STATES = ("waiting", "running", "stopped", "finished")  # the replay accepts commands
+
+
+def dashboard_page() -> str:
+    """index.html with the script and style addressed by their content, so a browser can never
+    combine the page with an outdated copy of either."""
+    page = (STATIC / "index.html").read_text(encoding="utf-8")
+    for name in ("app.js", "style.css"):
+        version = hashlib.sha256((STATIC / name).read_bytes()).hexdigest()[:8]
+        page = page.replace(f"/static/{name}", f"/static/{name}?v={version}")
+    return page
 
 
 class SpeedRequest(BaseModel):
@@ -38,9 +49,18 @@ def create_app(service: TwinService) -> FastAPI:
     app = FastAPI(title="Train digital twin", lifespan=lifespan)
     app.mount("/static", StaticFiles(directory=STATIC), name="static")
 
+    @app.middleware("http")
+    async def revalidate(request, call_next):
+        """Browsers must check for new files, or a page can run with an outdated script."""
+        response = await call_next(request)
+        response.headers["Cache-Control"] = "no-cache"
+        return response
+
+    page = dashboard_page()
+
     @app.get("/")
-    def index() -> FileResponse:
-        return FileResponse(STATIC / "index.html")
+    def index() -> HTMLResponse:
+        return HTMLResponse(page)
 
     @app.get("/api/health")
     def health(response: Response) -> dict:
@@ -56,6 +76,17 @@ def create_app(service: TwinService) -> FastAPI:
     @app.get("/api/stats")
     def api_stats() -> dict:
         return {**state.stats(), "queue_length": service.queue_length}
+
+    @app.get("/api/evidence")
+    def evidence(alert: int | None = None, section: int | None = None) -> dict:
+        if (alert is None) == (section is None):
+            raise HTTPException(422, "give either alert or section")
+        found = (
+            state.alert_evidence(alert) if alert is not None else state.section_evidence(section)
+        )
+        if found is None:
+            raise HTTPException(404, "nothing recorded for it")
+        return found
 
     def require_replay() -> None:
         if state.replay.get("state") not in ONLINE_STATES:

@@ -1,12 +1,14 @@
 """The representation model, the ingest worker and the API."""
 
 import json
+import re
 
 import pytest
 from fastapi.testclient import TestClient
 
 from conftest import HZ, SPEED_MS
 from digital_twin.messaging import INIT_TOPIC, STATUS_TOPIC
+from digital_twin.ml.model import Assessment
 from digital_twin.twin.api import create_app
 from digital_twin.twin.entities import Health, TrackSegment
 from digital_twin.twin.service import TwinService
@@ -25,20 +27,29 @@ def one_km_segments(monkeypatch):
 class FakeModel:
     """Flags every window with a large vibration."""
 
-    threshold = -0.5
+    threshold = 1.0
 
     def __init__(self, train_end=0.0):
-        self.meta = {"train_end": train_end, "score_mean": -0.4, "score_std": 0.05}
+        self.meta = {"train_end": train_end, "gyro_limit": 6}
 
-    def score_many(self, features):
-        return [-0.9 if f[0] > 100 else -0.4 for f in features]
+    def assess(self, features):
+        return [
+            Assessment(score, score, 0.0, "too strong", "x")
+            for score in (2.0 if f[0] > 100 else 0.5 for f in features)
+        ]
 
 
 def timestamp(second):
     return f"2025-05-14T07:{int(second // 60):02d}:{second % 60:06.3f}Z"
 
 
-def feed(state, seconds, rough=lambda second: False, position=lambda s: SPEED_MS * s):
+def feed(
+    state,
+    seconds,
+    rough=lambda second: False,
+    position=lambda s: SPEED_MS * s,
+    moved=lambda second: False,
+):
     """Drive north at constant speed; `rough` seconds shake ten times harder."""
     for i in range(int(seconds * HZ)):
         second = i / HZ
@@ -51,6 +62,7 @@ def feed(state, seconds, rough=lambda second: False, position=lambda s: SPEED_MS
             "imu/accel_x": shake,
             "imu/accel_y": shake,
             "imu/accel_z": 1000 + shake,
+            "imu/gyro_x": 60 if moved(second) else 1,
         }
         for name, value in readings.items():
             state.handle(name, {"ts": ts, "v": value, "seq": i + 1})
@@ -269,3 +281,59 @@ def test_a_segment_is_a_curve_when_its_direction_changes():
     assert TrackSegment(0, north).shape == "straight"
     assert TrackSegment(0, bend).shape == "curve"
     assert TrackSegment(0, north[:3]).shape is None
+
+
+def test_vibration_while_the_sensor_is_moved_does_not_count_against_the_track():
+    state = TwinState(FakeModel())
+    shaken = lambda s: 25 <= s < 30  # noqa: E731
+    feed(state, 40, rough=shaken, moved=shaken)
+
+    changes, _ = state.delta()
+    assert changes["alerts"] == []
+    assert state.segments[1].state is Health.NORMAL and state.segments[1].anomalous == 0
+    assert state.segments[1].disturbed >= 5
+    (disturbance,) = changes["disturbances"]
+    assert disturbance["seg"] == 1
+    assert all(w["score"] is None for w in state.windows if w["disturbed"])
+
+
+def test_an_alarm_keeps_its_evidence():
+    state = TwinState(FakeModel())
+    feed(state, 80, rough=lambda s: 40 <= s < 43)
+
+    found = state.alert_evidence(1)
+
+    t = found["alert"]["t"]
+    times = [w["t"] - t for w in found["windows"]]
+    assert -30 <= min(times) < -28 and 28 < max(times) <= 30
+    assert found["alert"]["reason"] == "too strong" and found["alert"]["axis"] == "x"
+    assert found["section"]["reasons"] == {"too strong, x axis": found["section"]["n_anom"]}
+    assert state.section_evidence(2)["alerts"][0]["id"] == 1
+    assert state.alert_evidence(9) is None
+
+
+def test_evidence_endpoint():
+    service = TwinService(TwinState(FakeModel()), "localhost", 1)
+    feed(service.state, 20, rough=lambda s: 5 <= s < 8)
+    client = TestClient(create_app(service))
+
+    assert client.get("/api/evidence?alert=1").json()["alert"]["id"] == 1
+    assert client.get("/api/evidence?section=0").json()["section"]["id"] == 0
+    assert client.get("/api/evidence?section=99").status_code == 404
+    assert client.get("/api/evidence").status_code == 422
+
+
+def test_browsers_are_told_to_check_for_new_dashboard_files():
+    client = TestClient(create_app(TwinService(TwinState(), "localhost", 1)))
+
+    for path in ("/", "/static/app.js"):
+        assert client.get(path).headers["cache-control"] == "no-cache"
+
+
+def test_the_page_addresses_script_and_style_by_their_content():
+    client = TestClient(create_app(TwinService(TwinState(), "localhost", 1)))
+
+    page = client.get("/").text
+
+    assert re.search(r"/static/app\.js\?v=[0-9a-f]{8}", page)
+    assert re.search(r"/static/style\.css\?v=[0-9a-f]{8}", page)

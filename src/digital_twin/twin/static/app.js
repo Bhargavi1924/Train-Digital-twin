@@ -52,6 +52,7 @@ function applySegment(segment) {
   if (!layer) {
     layer = segmentLayers[segment.id] = L.polyline(segment.path, style).addTo(map);
     layer.bindTooltip(() => describeSegment(segments[segment.id]));
+    layer.on("click", () => showDetails("section", segment.id));
   } else {
     layer.setLatLngs(segment.path);
     layer.setStyle(style);
@@ -68,8 +69,9 @@ function describeSegment(segment) {
   return `Section ${segment.id}: ${HEALTH_LABELS[segment.state]}${warning}<br>` +
     `${segment.shape ?? "shape unknown"}<br>` +
     `windows scored ${segment.n_scored} of ${segment.n}, unusual ${segment.n_anom}<br>` +
+    (segment.n_disturbed ? `sensor disturbed: ${segment.n_disturbed} s not judged<br>` : "") +
     `RMS mean ${segment.rms_mean} / max ${segment.rms_max} mg<br>` +
-    `average speed ${segment.speed_kmh} km/h`;
+    `average speed ${segment.speed_kmh} km/h<br><i>click for details</i>`;
 }
 
 function uncertainAt(segmentId) {
@@ -82,7 +84,9 @@ function uncertainAt(segmentId) {
 function describeAlarm(alarm) {
   return `<b>${alarm.severity === "serious" ? "Serious: sustained" : "Unusual"} vibration</b><br>` +
     `${alarm.clock} UTC, section ${alarm.seg}<br>` +
-    `RMS ${alarm.rms} mg at ${alarm.speed_kmh} km/h` +
+    `RMS ${alarm.rms} mg at ${alarm.speed_kmh} km/h<br>` +
+    `why: ${alarm.reason}, ${alarm.axis} axis` +
+    (alarm.drifting ? "<br>raised during drift: model less reliable" : "") +
     (uncertainAt(alarm.seg) ? "<br><b>GPS unreliable here: location uncertain</b>" : "");
 }
 
@@ -95,6 +99,7 @@ function applyAlarm(alarm) {
       radius: 14, weight: 3, fillOpacity: 0.12,
     }).addTo(map);
     marker.bindTooltip(() => describeAlarm(alarms[alarm.id]));
+    marker.on("click", () => showDetails("alert", alarm.id));
   }
   marker.setStyle({ color, fillColor: color });
   renderAlarms();
@@ -111,15 +116,28 @@ function renderAlarms() {
     item.innerHTML =
       `<div><b>${alarm.severity === "serious" ? "Serious vibration" : "Unusual vibration"}` +
       ` · section ${alarm.seg}</b>` +
+      `<span>${alarm.reason}, ${alarm.axis} axis</span>` +
       `<span>${alarm.clock} UTC · RMS ${alarm.rms} mg · ${alarm.speed_kmh} km/h` +
-      `${uncertainAt(alarm.seg) ? " · location uncertain" : ""}</span></div>`;
+      `${uncertainAt(alarm.seg) ? " · location uncertain" : ""}</span>` +
+      `${alarm.drifting ? "<em>model less reliable</em>" : ""}</div>`;
     item.addEventListener("click", () => {
       $("follow").checked = false;
       map.setView([alarm.lat, alarm.lon], 14);
-      alarmMarkers[alarm.id].openTooltip();
+      showDetails("alert", alarm.id);
     });
     return item;
   }));
+}
+
+// ---- sensor disturbed ----------------------------------------------------------------------
+const disturbances = {};
+
+function applyDisturbance(disturbance) {
+  disturbances[disturbance.id] = disturbance;
+  const list = Object.values(disturbances)
+    .map((d) => `${d.from}–${d.to} (section ${d.seg})`)
+    .join(", ");
+  $("disturbances").textContent = `Sensor moved ${list}: not judged.`;
 }
 
 // ---- stops ------------------------------------------------------------------------------------
@@ -183,21 +201,31 @@ function makeGauge(id, max, step, unit, bands = []) {
 }
 
 const speedGauge = makeGauge("g-speed", 350, 50, "km/h");
-// Where the dial is orange and red. On this recording 99 % of seconds are below 80 mg, and every
-// second above 120 mg was judged unusual by the model.
-const VIBRATION_BANDS = [
-  { from: 80, to: 120, level: "warning" },
-  { from: 120, to: 200, level: "serious" },
-];
-const vibrationGauge = makeGauge(
-  "g-vibration", 200, 40, "RMS, mg (last second)", VIBRATION_BANDS);
+// The dial is orange above 99 % of the training period and red above anything seen in it.
+const VIBRATION_MAX = 200;
+const VIBRATION_UNIT = "RMS, mg (last second)";
+let vibrationGauge = makeGauge("g-vibration", VIBRATION_MAX, 40, VIBRATION_UNIT);
+let bandsDrawn = false;
 speedGauge(null);
 vibrationGauge(null);
+
+function drawVibrationBands(ml) {
+  if (bandsDrawn || !ml.rms_p99) return;
+  bandsDrawn = true;
+  $("g-vibration").replaceChildren();
+  vibrationGauge = makeGauge("g-vibration", VIBRATION_MAX, 40, VIBRATION_UNIT, [
+    { from: ml.rms_p99, to: ml.rms_max, level: "warning" },
+    { from: ml.rms_max, to: VIBRATION_MAX, level: "serious" },
+  ]);
+  vibrationGauge(null);
+}
 
 // The needle and value turn orange for an unusual second and red when 3 in a row are unusual
 // (the same rule as a serious alarm). The colour stays a moment so it can be seen at high speeds.
 const GAUGE_HOLD_MS = 2000;
-const GAUGE_NOTES = { "": "", warning: " · unusual", serious: " · serious" };
+const GAUGE_NOTES = {
+  "": "", warning: " · unusual", serious: " · serious", disturbed: " · sensor disturbed",
+};
 const recentFlags = [];
 let gaugeLevel = "";
 let gaugeTimer = null;
@@ -207,15 +235,18 @@ function showVibrationLevel(level) {
   const gauge = $("g-vibration");
   gauge.classList.toggle("warning", level === "warning");
   gauge.classList.toggle("serious", level === "serious");
-  gauge.querySelector(".unit").textContent = `RMS, mg (last second)${GAUGE_NOTES[level]}`;
+  gauge.classList.toggle("disturbed", level === "disturbed");
+  gauge.querySelector(".unit").textContent = `${VIBRATION_UNIT}${GAUGE_NOTES[level]}`;
 }
 
-function judgeVibration(flagged) {
+function judgeVibration(flagged, disturbed) {
   recentFlags.push(flagged);
   if (recentFlags.length > 3) recentFlags.shift();
-  if (!flagged) return;
+  if (!flagged && !disturbed) return;
   const sustained = recentFlags.length === 3 && recentFlags.every(Boolean);
-  if (sustained || gaugeLevel !== "serious") {
+  if (disturbed) {
+    showVibrationLevel("disturbed");
+  } else if (sustained || gaugeLevel !== "serious") {
     showVibrationLevel(sustained ? "serious" : "warning");
   }
   clearTimeout(gaugeTimer);
@@ -277,7 +308,142 @@ function pushWindow(w) {
   pushPoint(scoreChart, label, w.score, w.flag);
   pushPoint(speedChart, label, w.speed_kmh, false);
   vibrationGauge(w.rms);
-  judgeVibration(w.flag);
+  judgeVibration(w.flag, w.disturbed);
+}
+
+// ---- evidence ----------------------------------------------------------------------------------
+const REFRESH_DETAILS_MS = 2000;
+const evidenceRms = makeChart("c-ev-rms", "#2f9fd8");
+const evidenceScore = makeChart("c-ev-score", "#7cc6e8", true);
+let shown = null; // {kind: "alert" | "section", id}
+
+function explain(reason, axis) {
+  return reason === "too strong"
+    ? `Vibration stronger than in almost all of the training period, mostly on the ${axis} axis.`
+    : "The mix of vibration over the three axes differs from the training period, " +
+      `mostly on the ${axis} axis.`;
+}
+
+function fillChart(chart, windows, field, limit) {
+  const [series, line] = chart.data.datasets;
+  chart.data.labels = windows.map((w) => hms(w.t));
+  series.data = windows.map((w) => w[field]);
+  series.pointRadius = windows.map((w) => (w.flag || w.disturbed ? 3 : 0));
+  series.pointBackgroundColor = windows.map((w) =>
+    css(w.disturbed ? "--gps_unreliable" : "--anomalous"));
+  if (line) line.data = windows.map(() => limit);
+  chart.update("none");
+}
+
+function facts(rows) {
+  $("details-facts").innerHTML = rows
+    .map(([name, value]) => `<dt>${name}</dt><dd>${escapeHtml(value)}</dd>`)
+    .join("");
+}
+
+function renderAlert(data) {
+  const { alert, section, cabin } = data;
+  $("details-title").textContent = `Alarm ${alert.id} · section ${alert.seg}`;
+  $("details-text").textContent = explain(alert.reason, alert.axis);
+  const reading = (name) => {
+    const row = ENVIRONMENT[name];
+    const value = cabin[name];
+    if (!value || typeof value.v !== "number") return "-";
+    return `${(value.v * row.scale).toFixed(row.decimals)} ${row.unit}`;
+  };
+  facts([
+    ["Time", `${alert.clock} UTC`],
+    ["Score (limit)", `${alert.score.toFixed(3)} (${data.threshold.toFixed(3)})`],
+    ["Vibration RMS", `${alert.rms} mg`],
+    ["Speed", `${alert.speed_kmh} km/h`],
+    ["Track", section?.shape ?? "shape unknown"],
+    ["Cabin", `${reading("env/temperature")}, ${reading("env/humidity")}`],
+  ]);
+}
+
+function renderSection(data) {
+  const { section, alerts } = data;
+  $("details-title").textContent = `Section ${section.id} · ${HEALTH_LABELS[section.state]}`;
+  const causes = Object.entries(section.reasons)
+    .sort((a, b) => b[1] - a[1])
+    .map(([cause, count]) => `${cause}: ${count} s`);
+  $("details-text").textContent = causes.length
+    ? `Why seconds were flagged: ${causes.join("; ")}.`
+    : "No second was flagged here.";
+  facts([
+    ["Judged seconds", `${section.n_scored} of ${section.n}`],
+    ["Unusual", `${section.n_anom} s`],
+    ["Alarms", alerts.map((a) => a.clock).join(", ") || "none"],
+    ["RMS mean / max", `${section.rms_mean} / ${section.rms_max} mg`],
+    ["Average speed", `${section.speed_kmh} km/h`],
+    ["Track", section.shape ?? "shape unknown"],
+  ]);
+}
+
+async function refreshDetails() {
+  if (!shown) return;
+  const { kind, id } = shown;
+  const response = await fetch(`/api/evidence?${kind}=${id}`).catch(() => null);
+  if (!response?.ok || shown?.id !== id || shown?.kind !== kind) return;
+  const data = await response.json();
+  $("details").hidden = false;
+  (kind === "alert" ? renderAlert : renderSection)(data);
+  fillChart(evidenceRms, data.windows, "rms");
+  fillChart(evidenceScore, data.windows, "score", data.threshold);
+  $("details-notes").innerHTML = (data.notes.length
+    ? data.notes
+    : ["No known problem with the position or the sensor."])
+    .map((note) => `<li>${escapeHtml(note)}</li>`)
+    .join("");
+}
+
+function showDetails(kind, id) {
+  shown = { kind, id };
+  refreshDetails();
+}
+
+$("details-close").addEventListener("click", () => {
+  shown = null;
+  $("details").hidden = true;
+});
+setInterval(refreshDetails, REFRESH_DETAILS_MS);
+
+// ---- model reliability ------------------------------------------------------------------------
+let wasDrifting = null;
+
+function describeReliability(drift, ml) {
+  if (!ml.enabled) return ["", "No model loaded", "Vibration is not judged."];
+  if (!drift.features.length) {
+    return ["", "Collecting data", "Not enough judged seconds to compare with training yet."];
+  }
+  if (!drift.active) {
+    return ["similar", "Similar to training",
+      `Vibration looks like the training period (until ${ml.train_end} UTC).`];
+  }
+  const how = drift.direction === "different"
+    ? "differs from that"
+    : `is ${drift.direction} than`;
+  return ["drifting", "Use alarms with care",
+    `Drift: vibration ${how} in training, since ${drift.since} UTC. ` +
+    "This is not a track fault."];
+}
+
+function applyReliability(drift, ml) {
+  const panel = $("reliability");
+  const [level, status, text] = describeReliability(drift, ml);
+  panel.classList.toggle("similar", level === "similar");
+  panel.classList.toggle("drifting", level === "drifting");
+  // draw the eye when drift starts, not when the page is opened during it
+  if (wasDrifting === false && drift.active) panel.classList.add("changed");
+  if (!drift.active) panel.classList.remove("changed");
+  if (drift.features.length) wasDrifting = drift.active;
+  $("rel-status").textContent = status;
+  $("rel-text").textContent = text;
+  const header = "<tr><th>Feature</th><th>Shift</th><th>Limit</th></tr>";
+  $("drift-table").innerHTML = header + drift.features.map((f) =>
+    `<tr class="${f.beyond ? "beyond" : ""}"><td>${f.name.replaceAll("_", " ")}</td>` +
+    `<td class="num">${f.shift > 0 ? "+" : ""}${f.shift}</td>` +
+    `<td class="num">±${f.limit}</td></tr>`).join("");
 }
 
 // ---- replay control -----------------------------------------------------------------------------
@@ -373,7 +539,7 @@ function applyCurrentSection(id) {
   const segment = segments[id];
   $("s-id").textContent = id ?? "-";
   $("s-rms").textContent = segment && segment.n ? `${segment.rms_mean} mg` : "-";
-  $("s-shape").textContent = segment?.shape ?? "measuring";
+  $("s-shape").textContent = segment?.shape ?? "-";
   $("s-health").textContent = segment ? HEALTH_LABELS[segment.state] : "-";
   $("s-health").style.color = segment ? css(`--${segment.state}`) : "";
 }
@@ -420,13 +586,12 @@ function applyState(state) {
   $("clock").textContent = state.clock
     ? `${state.date} ${state.clock} UTC (data time)`
     : "waiting for replay ...";
-  $("mlchip").textContent = state.ml.enabled ? "ML: anomaly model active" : "ML: no model loaded";
+  $("mlchip").textContent = state.ml.enabled
+    ? `ML: trained on data until ${state.ml.train_end} UTC`
+    : "ML: no model loaded";
   threshold = state.ml.threshold;
-  const drift = state.drift;
-  $("drift").textContent = drift.shift === null
-    ? "Drift: collecting ..."
-    : `Drift: ${drift.active ? "DETECTED" : "none"} (${drift.shift > 0 ? "+" : ""}${drift.shift} sigma)`;
-  $("drift").className = `chip${drift.active ? " bad" : ""}`;
+  drawVibrationBands(state.ml);
+  applyReliability(state.drift, state.ml);
   applyTrain(state.train);
   applyReplay(state);
   applyEnvironment(state.env);
@@ -452,6 +617,7 @@ function connect() {
     message.segments.forEach(applySegment);
     message.alerts.forEach(applyAlarm);
     message.stops.forEach(applyStop);
+    message.disturbances.forEach(applyDisturbance);
     message.windows.forEach(pushWindow);
     applyCurrentSection(message.state.train.segment);
     if (message.segments.length) applyRouteHealth();

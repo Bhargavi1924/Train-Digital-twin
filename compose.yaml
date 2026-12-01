@@ -1,7 +1,7 @@
 # Train the model once:  docker compose run --rm --build train
 # Start everything:      docker compose up --build
 # Dashboard:             http://localhost:8000
-# Replay settings:       see .env.example
+# Replay settings:       see README.md
 
 x-app: &app
   image: train-digital-twin

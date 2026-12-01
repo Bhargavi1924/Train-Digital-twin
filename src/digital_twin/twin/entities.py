@@ -49,6 +49,8 @@ class TrackSegment:
     scored: int = 0  # windows judged by the model
     anomalous: int = 0
     alerts: int = 0
+    disturbed: int = 0  # windows not judged because the sensor was moved
+    reasons: dict[str, int] = field(default_factory=dict)  # why windows were flagged
     rms_sum: float = 0.0
     rms_max: float = 0.0
     speed_sum: float = 0.0
@@ -58,8 +60,12 @@ class TrackSegment:
     state: Health = Health.PENDING
     version: int = field(default=0, repr=False)  # for sending only changes to the dashboard
 
-    def add_window(self, rms: float, speed_kmh: float, flagged: bool | None) -> None:
+    def add_window(
+        self, rms: float, speed_kmh: float, flagged: bool | None, cause: str | None = None
+    ) -> None:
         """`flagged` is None when the model did not judge the window."""
+        if cause:
+            self.reasons[cause] = self.reasons.get(cause, 0) + 1
         self.windows += 1
         self.rms_sum += rms
         self.rms_max = max(self.rms_max, rms)
@@ -111,6 +117,8 @@ class TrackSegment:
             "n_scored": self.scored,
             "n_anom": self.anomalous,
             "alerts": self.alerts,
+            "n_disturbed": self.disturbed,
+            "reasons": dict(self.reasons),
             "rms_mean": round(self.rms_sum / n, 1),
             "rms_max": round(self.rms_max, 1),
             "speed_kmh": round(self.speed_sum / n, 1),

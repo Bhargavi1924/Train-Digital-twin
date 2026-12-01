@@ -49,3 +49,4 @@ BY_NAME = {sensor.name: sensor for sensor in SENSORS}
 
 ACCEL_NAMES = ("imu/accel_x", "imu/accel_y", "imu/accel_z")
 GPS_NAMES = ("gps/lat", "gps/lon")
+GYRO_NAMES = ("imu/gyro_x", "imu/gyro_y", "imu/gyro_z")

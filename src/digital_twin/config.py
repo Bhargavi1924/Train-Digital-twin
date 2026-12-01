@@ -40,13 +40,22 @@ MIN_SCORED_WINDOWS = 3  # a segment stays "pending" below this
 ELEVATED_RATE = 0.10  # share of anomalous windows
 ANOMALOUS_RATE = 0.30
 
+# ---- anomaly model: what it learns comes from the training period only -----------------------
+TRAIN_MINUTES = 50.0  # training period, counted from the first reading of the recording
+CV_BLOCKS = 5  # contiguous blocks for the cross-validation that sets the threshold
+THRESHOLD_QUANTILE = 0.01  # share of held-out training windows above the anomaly threshold
+PART_QUANTILE = 0.995  # training quantile that scales the strength and pattern parts
+GYRO_LIMIT_FACTOR = 2.0  # sensor disturbed above this times the largest training rotation
+
 # ---- anomaly alerts and drift ----------------------------------------------------------------
 SPEED_RANGE_MARGIN = 1.05  # windows faster than 105 % of the training speed are not scored
 ALERT_WINDOW_COUNT = 3  # alert when ALERT_MIN_FLAGS of the last ALERT_WINDOW_COUNT are flagged
 ALERT_MIN_FLAGS = 2
 ALERT_COOLDOWN_S = 10.0
-DRIFT_WINDOWS = 300
-DRIFT_SIGMA = 1.0
+EVIDENCE_S = 30.0  # vibration kept before and after an alarm
+DRIFT_WINDOWS = 300  # recent scored windows compared with the training period
+DRIFT_HOLD_S = 60.0  # a shift must last this long (data time) to change the drift state
+DRIFT_MIN_LIMIT = 0.25  # smallest drift limit, in training standard deviations
 
 # ---- replay -----------------------------------------------------------------------------------
 REPLAY_SPEED_MIN = 1.0

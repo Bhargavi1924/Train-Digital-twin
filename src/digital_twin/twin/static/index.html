@@ -15,7 +15,6 @@
   <h1>Train Digital Twin <span>Madrid &rarr; Barcelona</span></h1>
   <span class="chip" id="clock">waiting for replay ...</span>
   <span class="chip" id="mlchip">ML: ?</span>
-  <span class="chip" id="drift">Drift: -</span>
   <span class="chip" id="conn">connecting</span>
 </header>
 
@@ -27,6 +26,19 @@
     </div>
     <div class="map-wrap">
       <div id="map"></div>
+      <div class="box details-box" id="details" hidden>
+        <h3><span id="details-title"></span>
+          <button type="button" id="details-close" title="close">&times;</button></h3>
+        <div class="details-body">
+          <p id="details-text"></p>
+          <dl id="details-facts"></dl>
+          <p class="muted">Vibration RMS (mg)</p>
+          <div class="chart small"><canvas id="c-ev-rms"></canvas></div>
+          <p class="muted">Anomaly score (above the dashed line is unusual)</p>
+          <div class="chart small"><canvas id="c-ev-score"></canvas></div>
+          <ul id="details-notes"></ul>
+        </div>
+      </div>
       <div class="box train-box">
         <h3>Train</h3>
         <dl>
@@ -65,7 +77,7 @@
   <section class="panel charts">
     <h2>Real-time view</h2>
     <h3>Vibration RMS (mg)</h3><div class="chart"><canvas id="c-rms"></canvas></div>
-    <h3>Anomaly score (below the dashed line is unusual)</h3><div class="chart"><canvas id="c-score"></canvas></div>
+    <h3>Anomaly score (above the dashed line is unusual)</h3><div class="chart"><canvas id="c-score"></canvas></div>
     <h3>Speed (km/h)</h3><div class="chart"><canvas id="c-speed"></canvas></div>
   </section>
 
@@ -94,6 +106,19 @@
         <dt><i class="dot elevated"></i>Elevated</dt><dd id="n-elevated">0</dd>
         <dt><i class="dot anomalous"></i>Anomalous</dt><dd id="n-anomalous">0</dd>
       </dl>
+    </section>
+    <section class="panel reliability" id="reliability">
+      <h2>Model reliability</h2>
+      <p class="status" id="rel-status">Waiting for data</p>
+      <p class="muted" id="rel-text"></p>
+      <p class="muted" id="disturbances">Sensor: no movement detected.</p>
+      <details>
+        <summary class="muted">details</summary>
+        <p class="muted">Drift is a lasting change of the vibration compared with the training
+          period. Shift of the last 300 judged seconds, in training standard deviations; the
+          limit is how far the training period itself varied.</p>
+        <table id="drift-table"></table>
+      </details>
     </section>
     <section class="panel alarms">
       <h2>Alarms <span class="badge" id="alarm-count">0</span></h2>

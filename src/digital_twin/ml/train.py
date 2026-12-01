@@ -1,82 +1,146 @@
-"""Train the anomaly model on the early part of the journey only.
+"""Train the anomaly model on the period before the replay, and nothing else.
 
     python -m digital_twin.ml.train --data data/vibration_raw.csv --out model
 
-The replay later starts after the training period (START=auto reads meta.json), and the twin
-never scores windows from the training period, so there is no data leakage.
+The training period is a fixed number of minutes from the first reading, so where it ends does not
+depend on anything later. The rows are cut there before anything is computed from them. The replay
+starts after it (START=auto) and refuses to start earlier. Nothing is learned during the replay.
 """
 
 import argparse
+import hashlib
 import json
 import logging
-import time
 from pathlib import Path
 
-import joblib
 import numpy as np
 import pandas as pd
-from sklearn.ensemble import IsolationForest
-from sklearn.pipeline import make_pipeline
-from sklearn.preprocessing import StandardScaler
 
-from ..config import SPEED_RANGE_MARGIN, WINDOW_S
+from ..config import (
+    DRIFT_MIN_LIMIT,
+    DRIFT_WINDOWS,
+    GYRO_LIMIT_FACTOR,
+    SPEED_RANGE_MARGIN,
+    THRESHOLD_QUANTILE,
+    TRAIN_MINUTES,
+    WINDOW_S,
+)
 from ..dataset import EPOCH_COLUMN, load_raw, numeric
 from ..logs import configure_logging
-from ..processing.features import FEATURES, iter_windows
-from ..sensors import ACCEL_NAMES, BY_NAME, GPS_NAMES
+from ..processing.features import FEATURES, Window, iter_windows
+from ..sensors import ACCEL_NAMES, BY_NAME, GPS_NAMES, GYRO_NAMES
 from ..settings import Settings
-from .model import META_FILE, MODEL_FILE
+from ..timeutil import format_utc
+from .model import FORMAT, MODEL_FILE, OLD_FILES, fit
 
 log = logging.getLogger(__name__)
 
 
-def extract_features(df: pd.DataFrame) -> np.ndarray:
-    """(windows, features) for a frame returned by `load_raw`."""
-    lat, lon = (numeric(df, BY_NAME[name].column) for name in GPS_NAMES)
-    accel = np.column_stack([numeric(df, BY_NAME[name].column) for name in ACCEL_NAMES])
-    windows = iter_windows(df[EPOCH_COLUMN].to_numpy(), lat, lon, accel)
-    features = np.asarray([window.features for window in windows])
-    return features[np.isfinite(features).all(axis=1)]
+def training_rows(df: pd.DataFrame, minutes: float = TRAIN_MINUTES) -> pd.DataFrame:
+    """The rows of the training period: the only data the model ever learns from."""
+    return df[df[EPOCH_COLUMN] <= df[EPOCH_COLUMN].iloc[0] + minutes * 60]
 
 
-def train(data: str, out: str, train_frac: float = 0.35, quantile: float = 0.01) -> dict:
-    df = load_raw(data)
-    t = df[EPOCH_COLUMN]
-    train_end = t.iloc[0] + train_frac * (t.iloc[-1] - t.iloc[0])
-    training = df[t <= train_end]
-    log.info("training on %d rows (%.0f %% of the journey)", len(training), train_frac * 100)
+def windows_of(df: pd.DataFrame) -> list[Window]:
+    """Vibration windows of a frame returned by `load_raw`."""
 
-    x = extract_features(training)
-    log.info("%d windows of %.0f s, features: %s", len(x), WINDOW_S, FEATURES)
-    speed_max = float(np.percentile(x[:, FEATURES.index("speed_kmh")], 99.5))
-    log.info(
-        "speed in the training period up to %.0f km/h; faster than %.0f km/h is not scored",
-        speed_max,
-        speed_max * SPEED_RANGE_MARGIN,
+    def columns(names: tuple[str, ...]) -> np.ndarray:
+        return np.column_stack([numeric(df, BY_NAME[name].column) for name in names])
+
+    gps = columns(GPS_NAMES)
+    windows = iter_windows(
+        df[EPOCH_COLUMN].to_numpy(),
+        gps[:, 0],
+        gps[:, 1],
+        columns(ACCEL_NAMES),
+        columns(GYRO_NAMES),
     )
+    return list(windows)
 
-    pipeline = make_pipeline(StandardScaler(), IsolationForest(n_estimators=100, random_state=0))
-    pipeline.fit(x)
-    scores = pipeline.score_samples(x)
+
+def drift_reference(features: np.ndarray) -> dict:
+    """Training mean and spread per feature, and how far stretches of the training period itself
+    strayed from them. Only a larger shift counts as drift."""
+    mean = features.mean(axis=0)
+    std = np.maximum(features.std(axis=0), 1e-9)
+    size = min(DRIFT_WINDOWS, len(features))
+    shifts = [
+        np.abs(features[start : start + size].mean(axis=0) - mean) / std
+        for start in range(0, len(features) - size + 1, max(size // 10, 1))
+    ]
+    limit = np.maximum(np.max(shifts, axis=0), DRIFT_MIN_LIMIT)
+    return {"mean": mean.tolist(), "std": std.tolist(), "limit": limit.tolist()}
+
+
+def train(
+    data: str,
+    out: str,
+    train_minutes: float = TRAIN_MINUTES,
+    quantile: float = THRESHOLD_QUANTILE,
+) -> dict:
+    df = load_raw(data)
+    start = float(df[EPOCH_COLUMN].iloc[0])
+    training = training_rows(df, train_minutes)
+    del df  # nothing after the training period can be used from here on
+    log.info("training on %d rows, the first %.0f minutes", len(training), train_minutes)
+
+    windows = windows_of(training)
+    gyro_limit = max(1.0, GYRO_LIMIT_FACTOR * max(w.gyro_max for w in windows))
+    windows = [w for w in windows if np.isfinite(w.features).all()]
+    features = np.array([w.features for w in windows])
+    speed_max = float(np.percentile([w.speed_kmh for w in windows], 99.5))
+
+    model, threshold, block_rates = fit(features, quantile)
+    rms = features[:, FEATURES.index("rms")]
     meta = {
-        "created": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
-        "algorithm": "IsolationForest(100 trees) on standardised window features",
+        "format": FORMAT,
+        "algorithm": "vibration strength and axis pattern compared with the training period",
         "features": FEATURES,
         "window_s": WINDOW_S,
-        "train_start": float(t.iloc[0]),
-        "train_end": float(train_end),
-        "n_windows": len(x),
+        "train_start": start,
+        "train_end": start + train_minutes * 60,
+        "train_rows": len(training),
+        "train_sha256": hashlib.sha256(
+            training.to_csv(index=False, lineterminator="\n").encode()
+        ).hexdigest(),
+        "n_windows": len(windows),
         "quantile": quantile,
-        "threshold": float(np.quantile(scores, quantile)),
+        "threshold": threshold,
+        "held_out_flag_rate_per_block": [round(rate, 4) for rate in block_rates],
         "speed_max_kmh": speed_max,
-        "score_mean": float(scores.mean()),
-        "score_std": float(scores.std()),
+        "gyro_limit": gyro_limit,
+        "rms_p99": float(np.quantile(rms, 0.99)),
+        "rms_max": float(rms.max()),
+        "drift": drift_reference(features),
+        "parameters": {
+            "mean": model.mean.tolist(),
+            "std": model.std.tolist(),
+            "precision": model.precision.tolist(),
+            "strength_limit": model.strength_limit,
+            "pattern_limit": model.pattern_limit,
+        },
     }
     directory = Path(out)
     directory.mkdir(parents=True, exist_ok=True)
-    joblib.dump(pipeline, directory / MODEL_FILE)
-    (directory / META_FILE).write_text(json.dumps(meta, indent=2))
-    log.info("threshold %.4f; model and metadata written to %s", meta["threshold"], directory)
+    (directory / MODEL_FILE).write_text(json.dumps(meta, indent=2))
+    for name in OLD_FILES:
+        (directory / name).unlink(missing_ok=True)
+
+    log.info(
+        "training period ends %s UTC; %d windows; speed up to %.0f km/h (faster than %.0f km/h "
+        "is not scored)",
+        format_utc(meta["train_end"]),
+        len(windows),
+        speed_max,
+        speed_max * SPEED_RANGE_MARGIN,
+    )
+    log.info(
+        "threshold %.3f; flagged in each held-out block %s; sensor disturbed above gyro %.0f",
+        threshold,
+        meta["held_out_flag_rate_per_block"],
+        gyro_limit,
+    )
+    log.info("model written to %s", directory / MODEL_FILE)
     return meta
 
 
@@ -86,17 +150,20 @@ def main() -> None:
     parser.add_argument("--data", default=settings.data_file)
     parser.add_argument("--out", default=settings.model_dir)
     parser.add_argument(
-        "--train-frac", type=float, default=0.35, help="share of the journey used for training"
+        "--train-minutes",
+        type=float,
+        default=TRAIN_MINUTES,
+        help="length of the training period from the first reading",
     )
     parser.add_argument(
         "--quantile",
         type=float,
-        default=0.01,
-        help="share of training windows that fall below the anomaly threshold",
+        default=THRESHOLD_QUANTILE,
+        help="share of held-out training windows that fall above the threshold",
     )
     args = parser.parse_args()
     configure_logging()
-    train(args.data, args.out, args.train_frac, args.quantile)
+    train(args.data, args.out, args.train_minutes, args.quantile)
 
 
 if __name__ == "__main__":

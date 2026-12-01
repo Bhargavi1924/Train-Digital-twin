@@ -18,7 +18,7 @@ from ..logs import configure_logging
 from ..messaging import QOS, STATUS_TOPIC, connect_with_retry, create_client
 from ..ml.model import read_meta
 from ..settings import Settings, env
-from ..timeutil import parse_timestamp
+from ..timeutil import format_utc, parse_timestamp
 from .initial import initial_situation
 from .publisher import Replayer
 
@@ -35,7 +35,11 @@ def parse_time(text: str) -> float:
 def select_period(
     df: pd.DataFrame, start: str, end: str, duration: float, meta: dict | None
 ) -> tuple[pd.DataFrame, pd.DataFrame]:
-    """Returns (rows before the period, rows to replay)."""
+    """Returns (rows before the period, rows to replay).
+
+    With a model, the period must start after its training period: the model must never be
+    asked about data it learned from.
+    """
     t = df[EPOCH_COLUMN]
     if start == "begin" or (start == "auto" and meta is None):
         t_start = float("-inf")
@@ -47,9 +51,10 @@ def select_period(
     if duration > 0:
         t_end = min(t_end, max(t_start, t.iloc[0]) + duration)
     if meta is not None and t_start < meta["train_end"]:
-        log.warning(
-            "the period overlaps the training data; the twin will not score windows before the "
-            "end of the training period"
+        raise ValueError(
+            "the replay must start after the training period of the model, which ends at "
+            f"{format_utc(meta['train_end'], '%Y-%m-%dT%H:%M:%SZ')}: use START=auto or a later "
+            "time"
         )
     return df[t <= t_start], df[(t > t_start) & (t <= t_end)]
 
@@ -84,9 +89,12 @@ def main() -> None:
             "the file goes back in time %d times; rows are sent in timestamp order",
             df.attrs["out_of_order_rows"],
         )
-    history, period = select_period(
-        df, args.start, args.end, args.duration, read_meta(args.model_dir)
-    )
+    try:
+        history, period = select_period(
+            df, args.start, args.end, args.duration, read_meta(args.model_dir)
+        )
+    except ValueError as error:
+        raise SystemExit(str(error)) from None
     if period.empty:
         raise SystemExit("no data in the selected period")
 
