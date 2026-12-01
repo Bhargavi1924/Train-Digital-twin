@@ -18,6 +18,7 @@ from ..config import (
     ALERT_WINDOW_COUNT,
     GAP_S,
     MOTION_HOLD_COUNT,
+    NEAR_ALARM_M,
     REPLAY_SPEED_MAX,
     REPLAY_SPEED_MIN,
     SEGMENT_LEN_M,
@@ -25,8 +26,8 @@ from ..config import (
     SEGMENT_PATH_STEP_M,
     SPEED_RANGE_MARGIN,
     STALE_SENSOR_S,
-    STOP_MIN_S,
-    STOP_RADIUS_M,
+    TRACK_MATCH_M,
+    TRACK_READ_EVERY_M,
 )
 from ..messaging import sensor_topic
 from ..ml.model import AnomalyModel, Assessment
@@ -38,6 +39,7 @@ from ..processing.quality import Issue, QualityChecker
 from ..processing.speed import SpeedEstimator
 from ..sensors import ACCEL_NAMES, BY_NAME, GPS_NAMES, GYRO_NAMES, SENSORS
 from ..timeutil import format_utc
+from ..track.geometry import TrackGeometry
 from .drift import DriftMonitor
 from .entities import TrackSegment, Train
 from .evidence import EvidenceStore, reliability_notes
@@ -55,9 +57,12 @@ class _PendingWindow:
 
 
 class TwinState:
-    def __init__(self, model: AnomalyModel | None = None) -> None:
+    def __init__(
+        self, model: AnomalyModel | None = None, track: TrackGeometry | None = None
+    ) -> None:
         self.lock = threading.RLock()
         self.model = model
+        self.track = track  # mapped railway, for the bend of each segment
         self.epoch = 0  # increases when a new replay run starts
         self.run_id: str | None = None
         self._old_runs: set[str] = set()
@@ -96,12 +101,9 @@ class TwinState:
         self._last_alert_t = float("-inf")
         self.alerts: list[dict] = []  # places on the route where vibration raised an alert
         self._alert_version = 0
-        self.stops: list[dict] = []  # places where the train (nearly) stood still
-        self._stop_version = 0
-        self._anchor: tuple[float, float, float] | None = None  # time and place being held
-        self._stop: dict | None = None
         self._out_of_range = False  # speed above what the model was trained on
         self._initialised = False
+        self._checked_at: tuple[float, float] | None = None
         self._last_motion_eval: float | None = None
         self._candidate, self._candidate_count = None, 0
 
@@ -246,7 +248,7 @@ class TwinState:
         train.speed_reliable = speed.reliable
         train.distance_km = round(speed.cum_m / 1000, 3)
         self._locate(t, lat, lon, speed.cum_m)
-        self._detect_stop(t, lat, lon)
+        self._read_track(lat, lon)
         self._evaluate_motion(t, speed)
 
     def _locate(self, t: float, lat: float, lon: float, distance_m: float) -> None:
@@ -261,11 +263,30 @@ class TwinState:
             self.current = self.segments[index] = TrackSegment(index, [start, point])
             self.current.location_uncertain = bool(previous and previous.gps_unreliable)
             self._entry = (t, distance_m)
+            self._match_track(self.current, lat, lon)
             self._touch(self.current)
         elif haversine_m(*self.current.path[-1], lat, lon) >= SEGMENT_PATH_STEP_M:
             self.current.path.append(point)
+            self._match_track(self.current, lat, lon)
             self._touch(self.current)
         self.train.segment = index
+
+    def _read_track(self, lat: float, lon: float) -> None:
+        """The bend of the mapped track at the train's position."""
+        if self.track is None:
+            return
+        last = self._checked_at
+        if last is not None and haversine_m(*last, lat, lon) < TRACK_READ_EVERY_M:
+            return
+        self._checked_at = (lat, lon)
+        self.train.curvature = self.track.curvature(lat, lon, TRACK_MATCH_M)
+
+    def _match_track(self, segment: TrackSegment, lat: float, lon: float) -> None:
+        if self.track is None:
+            return
+        curvature = self.track.curvature(lat, lon, TRACK_MATCH_M)
+        if curvature is not None:
+            segment.curvatures.append(curvature)
 
     def _leave(self, segment: TrackSegment, t: float, distance_m: float) -> None:
         """A segment crossed at an impossible speed has no usable location data."""
@@ -287,27 +308,6 @@ class TwinState:
                 f"GPS unreliable from segment {segment.id}: positions jump, "
                 "vibration there cannot be located",
             )
-
-    def _detect_stop(self, t: float, lat: float, lon: float) -> None:
-        anchor = self._anchor
-        if anchor is None or haversine_m(anchor[1], anchor[2], lat, lon) > STOP_RADIUS_M:
-            self._anchor, self._stop = (t, lat, lon), None
-            return
-        duration = int(t - anchor[0])
-        if duration < STOP_MIN_S:
-            return
-        if self._stop is None:
-            self._stop = {
-                "id": len(self.stops) + 1,
-                "clock": format_utc(anchor[0]),
-                "lat": anchor[1],
-                "lon": anchor[2],
-                "duration_s": 0,
-            }
-            self.stops.append(self._stop)
-        if duration > self._stop["duration_s"]:
-            self._stop_version += 1
-            self._stop.update(duration_s=duration, version=self._stop_version)
 
     def _evaluate_motion(self, t: float, speed: SpeedEstimator) -> None:
         if not speed.ready or not speed.reliable:
@@ -467,9 +467,10 @@ class TwinState:
             "axis": result.axis,
             "score": round(result.score, 3),
             "drifting": self.drift.active,  # judged while conditions differed from training
+            "near": [] if self.track is None else self.track.features_near(lat, lon, NEAR_ALARM_M),
         }
         self.alerts.append(alert)
-        self.evidence.open(alert, self.windows, dict(self.env))
+        self.evidence.open(alert, self.windows)
 
     def _escalate_alert(self, t: float) -> None:
         """The latest alert turns serious if its vibration goes on."""
@@ -479,6 +480,10 @@ class TwinState:
         if alert["severity"] == "warning" and t - alert["t"] < ALERT_COOLDOWN_S:
             self._alert_version += 1
             alert.update(severity="serious", version=self._alert_version)
+            segment = self.segments.get(alert["seg"])
+            if segment is not None:
+                segment.add_serious_alert()
+                self._touch(segment)
             self._event(t, "anomaly", f"Sustained abnormal vibration in segment {alert['seg']}")
 
     # ---- evidence ----------------------------------------------------------------------------
@@ -494,7 +499,6 @@ class TwinState:
                 "alert": dict(alert),
                 "section": None if segment is None else segment.to_dict(),
                 "windows": windows,
-                "cabin": record["cabin"],
                 "notes": reliability_notes(segment, windows, alert["drifting"]),
                 "threshold": self.model.threshold,
             }
@@ -568,13 +572,11 @@ class TwinState:
                 windows = list(self.windows)[-300:]
                 events = list(self.events)[-100:]
                 alerts = self.alerts
-                stops = self.stops
                 disturbances = self.disturbances
             else:
                 disturbances = [
                     d for d in self.disturbances if d["version"] > cursor["disturbance"]
                 ]
-                stops = [x for x in self.stops if x["version"] > cursor["stop"]]
                 alerts = [a for a in self.alerts if a["version"] > cursor["alert"]]
                 segments = [s for s in self.segments.values() if s.version > cursor["segment"]]
                 windows = [w for w in self.windows if w["seq"] > cursor["window"]]
@@ -584,14 +586,12 @@ class TwinState:
                 "window": self._window_seq,
                 "event": self._event_seq,
                 "alert": self._alert_version,
-                "stop": self._stop_version,
                 "disturbance": self._disturbance_version,
             }
             changes = {
                 "segments": [s.to_dict() for s in segments],
                 "windows": windows,
                 "alerts": [dict(a) for a in alerts],
-                "stops": [dict(x) for x in stops],
                 "disturbances": [dict(d) for d in disturbances],
                 "events": [
                     dict(e, clock="-" if e["t"] is None else format_utc(e["t"])) for e in events

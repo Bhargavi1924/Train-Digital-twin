@@ -59,6 +59,7 @@ docs/              design notes
 | 1 Dataset | `sensors.py`, `dataset.py` |
 | 2 Replay | `replay/` |
 | 3 Representation model | `twin/entities.py`, `twin/state.py` ([notes](docs/architecture.md)) |
+| Second data source: track geometry | `track/` (© OpenStreetMap contributors, ODbL) |
 | 4 Machine learning | `ml/`, `processing/features.py` ([validation](docs/validation.md)) |
 | 5 Visualisation | `twin/static/`, `twin/api.py` |
 | 6 Docker | `Dockerfile`, `compose.yaml` |

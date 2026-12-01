@@ -28,11 +28,14 @@ SEGMENT_LEN_M = 2000.0
 SEGMENT_MAX_SPEED_KMH = 350.0
 SEGMENT_PATH_STEP_M = 100.0  # spacing of the points drawn on the map
 STOP_SPEED_MS = 1.0
-# A stop is recorded when the position stays this close for this long. GPS wanders by tens of
-# metres at standstill, so the speed estimate alone does not reach zero.
-STOP_RADIUS_M = 100.0
-STOP_MIN_S = 20.0
-CURVE_BEARING_CHANGE_DEG = 10.0  # a segment turning more than this is a curve, else straight
+# Bend of a segment, from the mapped track (OpenStreetMap). The levels are our own choice.
+TRACK_MATCH_M = 50.0  # a position further than this from any mapped track is not matched
+TRACK_READ_EVERY_M = 25.0  # the bend at the train's position is read again after this distance
+NEAR_ALARM_M = 150.0  # what lies this close to an alarm is listed with it
+BEND_MIN_POINTS = 5  # matched positions needed before a segment's bend is stated
+BEND_QUANTILE = 0.8  # of the curvature along the segment: its tighter part, ignoring outliers
+BEND_STRAIGHT_RADIUS_M = 20_000.0  # a larger radius counts as straight
+BEND_TIGHT_RADIUS_M = 3_000.0  # a smaller radius counts as a tight curve
 ACCEL_WINDOW_S = 30.0  # shorter windows make GPS jitter flip the motion state
 ACCEL_THRESHOLD_MS2 = 0.15
 MOTION_HOLD_COUNT = 5  # a new motion state must be seen this many times (once per second)

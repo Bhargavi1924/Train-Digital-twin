@@ -1,4 +1,4 @@
-"""What an engineer needs to check an alarm: the vibration around it and the conditions."""
+"""What an engineer needs to check an alarm: the vibration around it and how far to trust it."""
 
 from collections.abc import Iterable
 
@@ -13,12 +13,11 @@ class EvidenceStore:
         self._records: dict[int, dict] = {}
         self._open: list[dict] = []  # records still waiting for the windows after their alarm
 
-    def open(self, alert: dict, history: Iterable[dict], cabin: dict) -> None:
+    def open(self, alert: dict, history: Iterable[dict]) -> None:
         """`history` ends with the window that raised the alarm."""
         t = alert["t"]
         record = {
             "t": t,
-            "cabin": cabin,
             "windows": [w for w in history if t - w["t"] <= EVIDENCE_S],
         }
         self._records[alert["id"]] = record

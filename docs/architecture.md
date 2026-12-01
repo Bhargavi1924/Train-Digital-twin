@@ -38,12 +38,24 @@ counted in kilometres from Madrid).
 - Segment health: pending (fewer than 3 scored windows) → normal / elevated (at least 10 % flagged)
   / anomalous (at least 30 % flagged and 2 windows). A segment crossed faster than 350 km/h on
   average becomes *GPS unreliable*; the segments next to it are marked location uncertain.
-- A segment with an alert is at least *elevated*, whatever its share of flagged windows.
+- A segment with an alert is at least *elevated*, and with a serious alert *anomalous*, whatever its
+  share of flagged windows. The dashboard calls these two levels *warning* and *serious*, the same
+  colours as the alarm circles.
 - Alert: a point on the route (shown as a circle). It starts as a warning and becomes serious when
   all of the last 3 windows are flagged.
 
-**Stops.** The position staying within 100 m for 20 s or more. **Shape.** A segment is a curve if
-its direction changes by more than 10 degrees, otherwise straight; unknown if the GPS is unreliable.
+**Track bend (second data source).** The railway lines of the route area come from OpenStreetMap
+(© OpenStreetMap contributors, ODbL). `python -m digital_twin.track.prepare` downloads them once and
+stores the curvature every 50 m in `track/railway.json.gz`; nothing is fetched while the twin runs.
+Each 100 m of travel is matched to mapped track within 50 m, high-speed lines first. A segment's
+radius is that of its tighter part: straight above 20 km, tight curve below 3 km, gentle curve in
+between (our own levels). The panel shows the bend where the train is now; a segment's bend is
+unknown if the GPS is unreliable or too little track matched.
+
+**Bridges, tunnels, points.** Bridges and tunnels of the high-speed lines are drawn on the map from the
+start. Each alarm lists the bridge, tunnel and points (switches) mapped within 150 m: a
+possible explanation, not a diagnosis. Raw GPS
+readings are not moved or changed.
 
 **Sensor disturbed.** A window with a rotation reading above twice the training maximum, and the
 window on each side, is shown but not judged and not counted for the segment. A window is therefore
@@ -65,8 +77,8 @@ first 50 minutes and never changes during the replay. Windows from the training 
 105 % of the training speed, or with a disturbed sensor are not judged. Training and the twin share
 the feature code. Details and results: [validation.md](validation.md).
 
-**Evidence.** For each alarm the twin keeps the windows from 30 s before to 30 s after, the cabin
-values and reasons to trust it less. `GET /api/evidence?alert=<id>` or `?section=<id>` returns them,
+**Evidence.** For each alarm the twin keeps the windows from 30 s before to 30 s after and reasons
+to trust it less. `GET /api/evidence?alert=<id>` or `?section=<id>` returns them,
 and the dashboard shows them when an alarm or a section is clicked.
 
 **Drift.** The mean of each feature over the last 300 judged windows is compared with training. A

@@ -11,17 +11,10 @@
 <script src="/static/app.js" defer></script>
 </head>
 <body>
-<header>
-  <h1>Train Digital Twin <span>Madrid &rarr; Barcelona</span></h1>
-  <span class="chip" id="clock">waiting for replay ...</span>
-  <span class="chip" id="mlchip">ML: ?</span>
-  <span class="chip" id="conn">connecting</span>
-</header>
-
 <main>
   <section class="panel map-panel">
     <div class="panel-head">
-      <h2>Route</h2>
+      <h2>Route <span>Madrid &rarr; Barcelona</span></h2>
       <label><input type="checkbox" id="follow" checked> follow train</label>
     </div>
     <div class="map-wrap">
@@ -42,6 +35,7 @@
       <div class="box train-box">
         <h3>Train</h3>
         <dl>
+          <dt>Time</dt><dd id="clock">-</dd>
           <dt>Position</dt><dd id="k-pos">-</dd>
           <dt id="k-speed-label">Speed</dt><dd id="k-speed">-</dd>
           <dt>Motion</dt><dd id="k-state">-</dd>
@@ -52,14 +46,11 @@
     </div>
     <div class="legend">
       <span><i class="line normal"></i>normal</span>
-      <span><i class="line elevated"></i>elevated</span>
-      <span><i class="line anomalous"></i>anomalous</span>
+      <span><i class="line elevated"></i><i class="ring warning"></i>warning</span>
+      <span><i class="line anomalous"></i><i class="ring serious"></i>serious</span>
       <span><i class="line gps_unreliable"></i>GPS unreliable</span>
-      <span><i class="line uncertain"></i>location uncertain</span>
-      <span><i class="line pending"></i>not enough data</span>
-      <span><i class="ring warning"></i>alarm</span>
-      <span><i class="ring serious"></i>serious alarm</span>
-      <span><i class="dot stop"></i>train stop</span>
+      <span><i class="line bridge"></i>bridge</span>
+      <span><i class="line tunnel"></i>tunnel</span>
     </div>
   </section>
 
@@ -74,20 +65,27 @@
     </section>
   </div>
 
+  <div class="side">
+    <section class="panel alarms">
+      <h2>Alarms <span class="badge" id="alarm-count">0</span></h2>
+      <ul id="alarms"></ul>
+      <p class="muted" id="no-alarms">No alarms so far.</p>
+    </section>
   <section class="panel charts">
     <h2>Real-time view</h2>
     <h3>Vibration RMS (mg)</h3><div class="chart"><canvas id="c-rms"></canvas></div>
     <h3>Anomaly score (above the dashed line is unusual)</h3><div class="chart"><canvas id="c-score"></canvas></div>
     <h3>Speed (km/h)</h3><div class="chart"><canvas id="c-speed"></canvas></div>
   </section>
+  </div>
 
   <div class="bottom">
     <section class="panel">
       <h2>Track section</h2>
       <dl class="params">
         <dt>Section</dt><dd id="s-id">-</dd>
-        <dt>Vibration level (mean)</dt><dd id="s-rms">-</dd>
-        <dt>Curve or straight</dt><dd id="s-shape">-</dd>
+        <dt>Vibration (mean)</dt><dd id="s-rms">-</dd>
+        <dt>Bend here</dt><dd id="s-shape">-</dd>
         <dt>Health status</dt><dd id="s-health">-</dd>
       </dl>
     </section>
@@ -103,8 +101,8 @@
       <h2>Route health</h2>
       <dl class="params counts">
         <dt><i class="dot normal"></i>Normal</dt><dd id="n-normal">0</dd>
-        <dt><i class="dot elevated"></i>Elevated</dt><dd id="n-elevated">0</dd>
-        <dt><i class="dot anomalous"></i>Anomalous</dt><dd id="n-anomalous">0</dd>
+        <dt><i class="dot elevated"></i>Warning</dt><dd id="n-elevated">0</dd>
+        <dt><i class="dot anomalous"></i>Serious</dt><dd id="n-anomalous">0</dd>
       </dl>
     </section>
     <section class="panel reliability" id="reliability">
@@ -120,17 +118,13 @@
         <table id="drift-table"></table>
       </details>
     </section>
-    <section class="panel alarms">
-      <h2>Alarms <span class="badge" id="alarm-count">0</span></h2>
-      <ul id="alarms"></ul>
-      <p class="muted" id="no-alarms">No alarms so far.</p>
-    </section>
   </div>
 </main>
 
 <footer>
   <section class="panel replay">
     <h2>Replay</h2>
+    <span class="chip" id="conn">connecting</span>
     <div class="controls" id="controls">
       <button type="button" data-action="start">&#9654; Start</button>
       <button type="button" data-action="stop">&#9632; Stop</button>
@@ -144,6 +138,7 @@
     <summary>Sensor readings and data checks</summary>
     <table id="sensors"></table>
   </details>
+  <p class="muted">Track geometry &copy; OpenStreetMap contributors (ODbL).</p>
 </footer>
 </body>
 </html>

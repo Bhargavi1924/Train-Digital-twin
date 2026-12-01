@@ -29,6 +29,7 @@ where = ["src"]
 
 [tool.setuptools.package-data]
 "digital_twin.twin" = ["static/*"]
+"digital_twin.track" = ["railway.json.gz"]
 
 [tool.ruff]
 line-length = 100

@@ -10,11 +10,13 @@ from enum import StrEnum
 
 from ..config import (
     ANOMALOUS_RATE,
-    CURVE_BEARING_CHANGE_DEG,
+    BEND_MIN_POINTS,
+    BEND_QUANTILE,
+    BEND_STRAIGHT_RADIUS_M,
+    BEND_TIGHT_RADIUS_M,
     ELEVATED_RATE,
     MIN_SCORED_WINDOWS,
 )
-from ..processing.geo import bearing_deg
 
 
 class Health(StrEnum):
@@ -23,6 +25,26 @@ class Health(StrEnum):
     ELEVATED = "elevated"
     ANOMALOUS = "anomalous"
     GPS_UNRELIABLE = "gps_unreliable"
+
+
+def bend_level(radius_m: float | None) -> str | None:
+    if radius_m is None:
+        return None
+    if radius_m > BEND_STRAIGHT_RADIUS_M:
+        return "straight"
+    return "tight curve" if radius_m < BEND_TIGHT_RADIUS_M else "gentle curve"
+
+
+def bend_fields(radius_m: float | None) -> dict:
+    """For the dashboard; a radius is only meaningful for a curve."""
+    bend = bend_level(radius_m)
+    curve = bend not in (None, "straight")
+    return {"bend": bend, "radius_m": round(radius_m, -2) if curve else None}
+
+
+def radius_of(curvature: float) -> float:
+    """Metres, from a curvature in 1/km. Infinite for a straight line."""
+    return 1000.0 / curvature if curvature > 0 else float("inf")
 
 
 @dataclass
@@ -36,9 +58,11 @@ class Train:
     altitude: float | None = None
     distance_km: float = 0.0
     segment: int | None = None
+    curvature: float | None = None  # of the mapped track at this position, 1/km
 
     def to_dict(self) -> dict:
-        return asdict(self)
+        radius = None if self.curvature is None else radius_of(self.curvature)
+        return {**asdict(self), **bend_fields(radius)}
 
 
 @dataclass
@@ -49,11 +73,13 @@ class TrackSegment:
     scored: int = 0  # windows judged by the model
     anomalous: int = 0
     alerts: int = 0
+    serious_alerts: int = 0
     disturbed: int = 0  # windows not judged because the sensor was moved
     reasons: dict[str, int] = field(default_factory=dict)  # why windows were flagged
     rms_sum: float = 0.0
     rms_max: float = 0.0
     speed_sum: float = 0.0
+    curvatures: list[float] = field(default_factory=list, repr=False)  # of the mapped track, 1/km
     gps_speed_kmh: float | None = None  # average from entry to exit, set when the train leaves
     gps_unreliable: bool = False  # positions jumped across this segment
     location_uncertain: bool = False  # next to an unreliable segment
@@ -79,6 +105,11 @@ class TrackSegment:
         self.alerts += 1
         self.state = self._health()
 
+    def add_serious_alert(self) -> None:
+        """One of the segment's alerts went on: it is now a serious one."""
+        self.serious_alerts += 1
+        self.state = self._health()
+
     def mark_gps_unreliable(self) -> None:
         self.gps_unreliable = True
         self.state = self._health()
@@ -88,7 +119,8 @@ class TrackSegment:
             return Health.GPS_UNRELIABLE
         rate = self.anomalous / max(self.scored, 1)
         enough = self.scored >= MIN_SCORED_WINDOWS
-        if enough and rate >= ANOMALOUS_RATE and self.anomalous >= 2:
+        # orange and red mean the same for a segment as for the alarm circles on it
+        if self.serious_alerts or (enough and rate >= ANOMALOUS_RATE and self.anomalous >= 2):
             return Health.ANOMALOUS
         # an alert counts however long the train spent here: at low speed the share is diluted
         if self.alerts or (enough and rate >= ELEVATED_RATE and self.anomalous >= 1):
@@ -96,17 +128,17 @@ class TrackSegment:
         return Health.NORMAL if enough else Health.PENDING
 
     @property
-    def shape(self) -> str | None:
-        """ "curve" or "straight", from the change of direction along the path.
-
-        None while the path is too short, or when the positions cannot be trusted.
-        """
-        path = self.path
-        if self.gps_unreliable or len(path) < 6:
+    def radius_m(self) -> float | None:
+        """Radius of the segment's tighter part on the mapped track. None while too little of it
+        is matched, or when the positions cannot be trusted. Infinite for a straight line."""
+        if self.gps_unreliable or len(self.curvatures) < BEND_MIN_POINTS:
             return None
-        change = bearing_deg(*path[-3], *path[-1]) - bearing_deg(*path[0], *path[2])
-        change = abs((change + 180) % 360 - 180)
-        return "curve" if change > CURVE_BEARING_CHANGE_DEG else "straight"
+        ordered = sorted(self.curvatures)
+        return radius_of(ordered[int(BEND_QUANTILE * (len(ordered) - 1))])
+
+    @property
+    def bend(self) -> str | None:
+        return bend_level(self.radius_m)
 
     def to_dict(self) -> dict:
         n = max(self.windows, 1)
@@ -124,6 +156,6 @@ class TrackSegment:
             "speed_kmh": round(self.speed_sum / n, 1),
             "gps_speed_kmh": None if self.gps_speed_kmh is None else round(self.gps_speed_kmh),
             "location_uncertain": self.location_uncertain,
-            "shape": self.shape,
+            **bend_fields(self.radius_m),
             "path": self.path,
         }

@@ -64,8 +64,21 @@ model reported this as the most serious track anomaly of the journey.
 |---|---|---|
 | Distance travelled | 624 km | Madrid–Barcelona high-speed line is about 620 km |
 | Highest speed | 320 km/h | GPS speeds above this are rejected |
-| Stops | 08:20 (39 s), 08:44 (45 s) | near-standstills; no independent timetable was checked |
 | Messages | sent equals received at 10x | `/api/stats` after a finished replay |
+
+**Against an outside source (OpenStreetMap railway lines).** One GPS position per second over the
+whole recording lies a median 3.5 m from the nearest mapped track; 96 % within 20 m, 99 % within
+50 m, worst 751 m. Positions where the GPS speed is rejected are close to the track too (median
+5 m), which suggests they lag along the line rather than leave it. With parallel tracks the nearest
+one makes the fit look better, and neither source is proven exact. Between 08:26 and 08:36 the fit
+is weaker (median 15 m), cause unknown.
+
+**Track bend.** Sections called straight turn a median 1 degree on the GPS path, gentle curves 9 and
+tight curves 23, so the mapped bend and the GPS agree in order.
+
+**No train stops are shown.** Near Lleida (08:20) and Camp de Tarragona (08:44) the GPS position
+barely moves for about 40 s, but vibration there is at its normal running level (29 to 33 mg;
+about 11 mg in the slow first minutes), so a standstill cannot be claimed from position alone.
 
 **Invalid conditions reported:** repeated timestamps (1,218 rows), implausible GPS jumps (328),
 values outside their range, gaps, lost messages, unreliable GPS per track section, speed outside

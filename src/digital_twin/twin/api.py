@@ -77,6 +77,10 @@ def create_app(service: TwinService) -> FastAPI:
     def api_stats() -> dict:
         return {**state.stats(), "queue_length": service.queue_length}
 
+    @app.get("/api/structures")
+    def structures() -> list[dict]:
+        return [] if state.track is None else state.track.map_structures()
+
     @app.get("/api/evidence")
     def evidence(alert: int | None = None, section: int | None = None) -> dict:
         if (alert is None) == (section is None):

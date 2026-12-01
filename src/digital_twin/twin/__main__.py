@@ -11,6 +11,7 @@ import uvicorn
 from ..logs import configure_logging
 from ..ml.model import AnomalyModel
 from ..settings import Settings, env
+from ..track.geometry import TrackGeometry
 from .api import create_app
 from .service import TwinService
 from .state import TwinState
@@ -29,7 +30,10 @@ def main() -> None:
     model = AnomalyModel.load(settings.model_dir)
     if model is None:
         log.warning("no trained model: the twin runs without anomaly detection")
-    service = TwinService(TwinState(model), settings.mqtt_host, settings.mqtt_port)
+    track = TrackGeometry.load()
+    if track is None:
+        log.warning("no track reference file: the bend of track segments is unknown")
+    service = TwinService(TwinState(model, track), settings.mqtt_host, settings.mqtt_port)
     uvicorn.run(create_app(service), host=args.host, port=args.port, access_log=False)
 
 

@@ -5,8 +5,8 @@ const SPEED_PRESETS = [1, 2, 5, 10, 15, 20];
 const HEALTH_LABELS = {
   pending: "not enough data",
   normal: "normal",
-  elevated: "elevated",
-  anomalous: "anomalous",
+  elevated: "warning",
+  anomalous: "serious",
   gps_unreliable: "GPS unreliable",
 };
 const ENVIRONMENT = {
@@ -16,6 +16,17 @@ const ENVIRONMENT = {
 };
 
 const $ = (id) => document.getElementById(id);
+
+// "Straight", "Gentle curve, R 6.2 km"; the dash means not known
+function bendText(segment) {
+  if (!segment?.bend) return "-";
+  const name = segment.bend[0].toUpperCase() + segment.bend.slice(1);
+  if (segment.radius_m === null) return name;
+  const radius = segment.radius_m < 1000
+    ? `${segment.radius_m} m`
+    : `${(segment.radius_m / 1000).toFixed(1)} km`;
+  return `${name}, R ${radius}`;
+}
 const css = (name) => getComputedStyle(document.documentElement).getPropertyValue(name).trim();
 const hms = (t) => new Date(t * 1000).toISOString().slice(11, 19);
 const escapeHtml = (text) =>
@@ -28,12 +39,32 @@ L.tileLayer("https://tile.openstreetmap.org/{z}/{x}/{y}.png", {
   attribution: "&copy; OpenStreetMap contributors",
 }).addTo(map);
 
+// bridges and tunnels are drawn as a wide band underneath the health colour of the track
+map.createPane("structures").style.zIndex = 390;
+
+// they are fixed, so all of them are drawn at once; thinner when zoomed out
+const structureWidth = () => Math.min(17, Math.max(5, (map.getZoom() - 7) * 3));
+const structureLines = [];
+
+async function drawStructures() {
+  const response = await fetch("/api/structures").catch(() => null);
+  if (!response?.ok) return;
+  for (const structure of await response.json()) {
+    const line = L.polyline(structure.path, {
+      pane: "structures", color: css(`--${structure.kind}`), weight: structureWidth(),
+    }).bindTooltip(structure.kind === "tunnel" ? "Tunnel" : "Bridge").addTo(map);
+    structureLines.push(line);
+  }
+}
+map.on("zoomend", () => {
+  for (const line of structureLines) line.setStyle({ weight: structureWidth() });
+});
+drawStructures();
+
 const segments = {};
 const segmentLayers = {};
 const alarms = {};
 const alarmMarkers = {};
-const stops = {};
-const stopMarkers = {};
 const trainMarker = L.circleMarker([0, 0], {
   radius: 9, color: "#14213d", weight: 3, fillColor: "#ffd166", fillOpacity: 1,
 });
@@ -45,7 +76,7 @@ function applySegment(segment) {
   const style = {
     color: css(`--${segment.state}`),
     weight: 7,
-    opacity: segment.location_uncertain && !unreliable ? 0.4 : 0.95,
+    opacity: 0.95,
     dashArray: unreliable ? "3 11" : null,
   };
   let layer = segmentLayers[segment.id];
@@ -67,7 +98,7 @@ function describeSegment(segment) {
     warning = "<br><b>Next to unreliable GPS: location of the vibration uncertain</b>";
   }
   return `Section ${segment.id}: ${HEALTH_LABELS[segment.state]}${warning}<br>` +
-    `${segment.shape ?? "shape unknown"}<br>` +
+    `track bend: ${bendText(segment)}<br>` +
     `windows scored ${segment.n_scored} of ${segment.n}, unusual ${segment.n_anom}<br>` +
     (segment.n_disturbed ? `sensor disturbed: ${segment.n_disturbed} s not judged<br>` : "") +
     `RMS mean ${segment.rms_mean} / max ${segment.rms_max} mg<br>` +
@@ -86,6 +117,7 @@ function describeAlarm(alarm) {
     `${alarm.clock} UTC, section ${alarm.seg}<br>` +
     `RMS ${alarm.rms} mg at ${alarm.speed_kmh} km/h<br>` +
     `why: ${alarm.reason}, ${alarm.axis} axis` +
+    (alarm.near.length ? `<br>on the map: ${alarm.near.join(", ")}` : "") +
     (alarm.drifting ? "<br>raised during drift: model less reliable" : "") +
     (uncertainAt(alarm.seg) ? "<br><b>GPS unreliable here: location uncertain</b>" : "");
 }
@@ -138,22 +170,6 @@ function applyDisturbance(disturbance) {
     .map((d) => `${d.from}–${d.to} (section ${d.seg})`)
     .join(", ");
   $("disturbances").textContent = `Sensor moved ${list}: not judged.`;
-}
-
-// ---- stops ------------------------------------------------------------------------------------
-function describeStop(stop) {
-  return `<b>Train stop</b><br>from ${stop.clock} UTC, about ${stop.duration_s} s<br>` +
-    "(position held within 100 m)";
-}
-
-function applyStop(stop) {
-  stops[stop.id] = stop;
-  if (!stopMarkers[stop.id]) {
-    stopMarkers[stop.id] = L.circleMarker([stop.lat, stop.lon], {
-      radius: 8, weight: 3, color: "#ffffff", fillColor: css("--stop"), fillOpacity: 1,
-    }).addTo(map);
-    stopMarkers[stop.id].bindTooltip(() => describeStop(stops[stop.id]));
-  }
 }
 
 // ---- gauges -------------------------------------------------------------------------------------
@@ -330,7 +346,7 @@ function fillChart(chart, windows, field, limit) {
   series.data = windows.map((w) => w[field]);
   series.pointRadius = windows.map((w) => (w.flag || w.disturbed ? 3 : 0));
   series.pointBackgroundColor = windows.map((w) =>
-    css(w.disturbed ? "--gps_unreliable" : "--anomalous"));
+    css(w.disturbed ? "--doubt" : "--anomalous"));
   if (line) line.data = windows.map(() => limit);
   chart.update("none");
 }
@@ -342,22 +358,16 @@ function facts(rows) {
 }
 
 function renderAlert(data) {
-  const { alert, section, cabin } = data;
+  const { alert, section } = data;
   $("details-title").textContent = `Alarm ${alert.id} · section ${alert.seg}`;
   $("details-text").textContent = explain(alert.reason, alert.axis);
-  const reading = (name) => {
-    const row = ENVIRONMENT[name];
-    const value = cabin[name];
-    if (!value || typeof value.v !== "number") return "-";
-    return `${(value.v * row.scale).toFixed(row.decimals)} ${row.unit}`;
-  };
   facts([
     ["Time", `${alert.clock} UTC`],
     ["Score (limit)", `${alert.score.toFixed(3)} (${data.threshold.toFixed(3)})`],
     ["Vibration RMS", `${alert.rms} mg`],
     ["Speed", `${alert.speed_kmh} km/h`],
-    ["Track", section?.shape ?? "shape unknown"],
-    ["Cabin", `${reading("env/temperature")}, ${reading("env/humidity")}`],
+    ["Track bend", bendText(section)],
+    ["On the map", alert.near.join(", ") || "no bridge, tunnel or points nearby"],
   ]);
 }
 
@@ -376,7 +386,7 @@ function renderSection(data) {
     ["Alarms", alerts.map((a) => a.clock).join(", ") || "none"],
     ["RMS mean / max", `${section.rms_mean} / ${section.rms_max} mg`],
     ["Average speed", `${section.speed_kmh} km/h`],
-    ["Track", section.shape ?? "shape unknown"],
+    ["Track bend", bendText(section)],
   ]);
 }
 
@@ -392,7 +402,7 @@ async function refreshDetails() {
   fillChart(evidenceScore, data.windows, "score", data.threshold);
   $("details-notes").innerHTML = (data.notes.length
     ? data.notes
-    : ["No known problem with the position or the sensor."])
+    : ["Checks passed: no GPS jumps across this section, sensor not moved."])
     .map((note) => `<li>${escapeHtml(note)}</li>`)
     .join("");
 }
@@ -522,6 +532,7 @@ function applyTrain(train) {
   $("k-speed").textContent = train.lat === null ? "-" : `${train.speed_kmh} km/h`;
   $("k-speed-label").textContent = train.speed_reliable ? "Speed" : "Speed (held, GPS)";
   $("k-state").textContent = train.state ?? "-";
+  $("s-shape").textContent = bendText(train);
   $("k-alt").textContent = train.altitude === null ? "-" : `${train.altitude.toFixed(0)} m`;
   $("k-dist").textContent = `${train.distance_km} km`;
   if (train.lat === null) return;
@@ -539,8 +550,7 @@ function applyCurrentSection(id) {
   const segment = segments[id];
   $("s-id").textContent = id ?? "-";
   $("s-rms").textContent = segment && segment.n ? `${segment.rms_mean} mg` : "-";
-  $("s-shape").textContent = segment?.shape ?? "-";
-  $("s-health").textContent = segment ? HEALTH_LABELS[segment.state] : "-";
+    $("s-health").textContent = segment ? HEALTH_LABELS[segment.state] : "-";
   $("s-health").style.color = segment ? css(`--${segment.state}`) : "";
 }
 
@@ -583,12 +593,8 @@ function applySensors(sensors, staleAfter) {
 }
 
 function applyState(state) {
-  $("clock").textContent = state.clock
-    ? `${state.date} ${state.clock} UTC (data time)`
-    : "waiting for replay ...";
-  $("mlchip").textContent = state.ml.enabled
-    ? `ML: trained on data until ${state.ml.train_end} UTC`
-    : "ML: no model loaded";
+  $("clock").textContent = state.clock ? `${state.clock} UTC` : "-";
+  $("clock").title = state.date ? `${state.date}, time in the recording` : "";
   threshold = state.ml.threshold;
   drawVibrationBands(state.ml);
   applyReliability(state.drift, state.ml);
@@ -616,7 +622,6 @@ function connect() {
     applyState(message.state);
     message.segments.forEach(applySegment);
     message.alerts.forEach(applyAlarm);
-    message.stops.forEach(applyStop);
     message.disturbances.forEach(applyDisturbance);
     message.windows.forEach(pushWindow);
     applyCurrentSection(message.state.train.segment);
