@@ -65,6 +65,10 @@ class Train:
         return {**asdict(self), **bend_fields(radius)}
 
 
+# a segment only ever moves up this list (or to GPS_UNRELIABLE), so colours do not flicker
+SEVERITY = (Health.PENDING, Health.NORMAL, Health.ELEVATED, Health.ANOMALOUS)
+
+
 @dataclass
 class TrackSegment:
     id: int
@@ -83,6 +87,7 @@ class TrackSegment:
     gps_speed_kmh: float | None = None  # average from entry to exit, set when the train leaves
     gps_unreliable: bool = False  # positions jumped across this segment
     location_uncertain: bool = False  # next to an unreliable segment
+    closed: bool = False  # the train has left: the share of unusual seconds is final
     state: Health = Health.PENDING
     version: int = field(default=0, repr=False)  # for sending only changes to the dashboard
 
@@ -99,26 +104,38 @@ class TrackSegment:
         if flagged is not None:
             self.scored += 1
             self.anomalous += int(flagged)
-        self.state = self._health()
+        self._update()
 
     def add_alert(self) -> None:
         self.alerts += 1
-        self.state = self._health()
+        self._update()
 
     def add_serious_alert(self) -> None:
         """One of the segment's alerts went on: it is now a serious one."""
         self.serious_alerts += 1
-        self.state = self._health()
+        self._update()
 
     def mark_gps_unreliable(self) -> None:
         self.gps_unreliable = True
-        self.state = self._health()
+        self._update()
+
+    def close(self) -> None:
+        """The train has left the segment."""
+        self.closed = True
+        self._update()
+
+    def _update(self) -> None:
+        new = self._health()
+        if new is not Health.GPS_UNRELIABLE and SEVERITY.index(new) < SEVERITY.index(self.state):
+            return
+        self.state = new
 
     def _health(self) -> Health:
         if self.gps_unreliable:
             return Health.GPS_UNRELIABLE
-        rate = self.anomalous / max(self.scored, 1)
         enough = self.scored >= MIN_SCORED_WINDOWS
+        # while the train is inside, the share swings with every second, so only alarms count
+        rate = self.anomalous / max(self.scored, 1) if self.closed else 0.0
         # orange and red mean the same for a segment as for the alarm circles on it
         if self.serious_alerts or (enough and rate >= ANOMALOUS_RATE and self.anomalous >= 2):
             return Health.ANOMALOUS

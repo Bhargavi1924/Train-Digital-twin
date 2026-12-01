@@ -144,6 +144,9 @@ class TwinState:
                 if last:
                     self._release(last)
                     self.score_pending()
+                if self.current:  # the journey ends here
+                    self.current.close()
+                    self._touch(self.current)
             if status.get("state") == "finished" and "sent" in status:
                 self._verify_delivery(status["sent"])
             # an "offline" notice has no progress fields: keep what is already known
@@ -290,6 +293,8 @@ class TwinState:
 
     def _leave(self, segment: TrackSegment, t: float, distance_m: float) -> None:
         """A segment crossed at an impossible speed has no usable location data."""
+        segment.close()
+        self._touch(segment)
         entry_t, entry_m = self._entry
         if t <= entry_t:
             return

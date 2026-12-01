@@ -78,8 +78,8 @@ value of the slower sensors, so those are published only when the logged value c
 | `imu/gyro_x`, `_y`, `_z` | rotation | raw | 0.8–3.1 | every row |
 | `mag/x`, `/y`, `/z` | magnetic field | uT | 7.7 | on change |
 | `nav/heading` | heading | deg | 7.9 | on change |
-| `env/temperature` | cabin temperature | C | 2.4 | on change |
-| `env/humidity` | cabin humidity | % | 9.3 | on change |
+| `env/temperature` | temperature at the unit | C | 2.4 | on change |
+| `env/humidity` | humidity at the unit | % | 9.3 | on change |
 | `env/pressure` | air pressure | Pa | 10.2 | on change |
 
 The units `mg` and `uT` are assumptions; the dataset page does not document them.

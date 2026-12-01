@@ -45,13 +45,15 @@ map.createPane("structures").style.zIndex = 390;
 // they are fixed, so all of them are drawn at once; thinner when zoomed out
 const structureWidth = () => Math.min(17, Math.max(5, (map.getZoom() - 7) * 3));
 const structureLines = [];
+// hundreds of lines: drawn on one canvas, which stays smooth while zooming
+const structureRenderer = L.canvas({ pane: "structures", padding: 0.5 });
 
 async function drawStructures() {
   const response = await fetch("/api/structures").catch(() => null);
   if (!response?.ok) return;
   for (const structure of await response.json()) {
     const line = L.polyline(structure.path, {
-      pane: "structures", color: css(`--${structure.kind}`), weight: structureWidth(),
+      renderer: structureRenderer, color: css(`--${structure.kind}`), weight: structureWidth(),
     }).bindTooltip(structure.kind === "tunnel" ? "Tunnel" : "Bridge").addTo(map);
     structureLines.push(line);
   }
@@ -69,6 +71,30 @@ const trainMarker = L.circleMarker([0, 0], {
   radius: 9, color: "#14213d", weight: 3, fillColor: "#ffd166", fillOpacity: 1,
 });
 let trainOnMap = false;
+let zooming = false;
+let trainPosition = null;
+
+// Moves the dot, and the map with it when following. Not during a zoom: Leaflet is then still
+// scaling the old picture, so anything moved now would jump.
+function placeTrain() {
+  if (zooming || !trainPosition) return;
+  trainMarker.setLatLng(trainPosition);
+  if ($("follow").checked) map.panTo(trainPosition, { animate: false });
+}
+
+// while following, zoom around the train (the centre), not around the mouse pointer
+function applyZoomAnchor() {
+  const anchor = $("follow").checked ? "center" : true;
+  Object.assign(map.options, {
+    scrollWheelZoom: anchor, doubleClickZoom: anchor, touchZoom: anchor,
+  });
+}
+
+map.on("zoomstart", () => { zooming = true; });
+map.on("zoomend", () => {
+  zooming = false;
+  placeTrain();
+});
 
 function applySegment(segment) {
   segments[segment.id] = segment;
@@ -530,20 +556,20 @@ function applyReplay(state) {
 function applyTrain(train) {
   speedGauge(train.lat === null ? null : train.speed_kmh);
   $("k-speed").textContent = train.lat === null ? "-" : `${train.speed_kmh} km/h`;
-  $("k-speed-label").textContent = train.speed_reliable ? "Speed" : "Speed (held, GPS)";
+  $("k-speed-label").textContent = train.speed_reliable ? "Speed" : "Speed (held)";
   $("k-state").textContent = train.state ?? "-";
   $("s-shape").textContent = bendText(train);
   $("k-alt").textContent = train.altitude === null ? "-" : `${train.altitude.toFixed(0)} m`;
   $("k-dist").textContent = `${train.distance_km} km`;
   if (train.lat === null) return;
   $("k-pos").textContent = `${train.lat.toFixed(4)}, ${train.lon.toFixed(4)}`;
-  trainMarker.setLatLng([train.lat, train.lon]);
+  trainPosition = [train.lat, train.lon];
   if (!trainOnMap) {
-    trainMarker.addTo(map);
+    trainMarker.setLatLng(trainPosition).addTo(map);
     trainOnMap = true;
     map.setView([train.lat, train.lon], 10, { animate: false });
   }
-  if ($("follow").checked) map.panTo([train.lat, train.lon], { animate: false });
+  placeTrain();
 }
 
 function applyCurrentSection(id) {
@@ -603,6 +629,12 @@ function applyState(state) {
   applyEnvironment(state.env);
   applySensors(state.sensors, state.limits.stale_s);
 }
+
+$("follow").addEventListener("change", () => {
+  applyZoomAnchor();
+  placeTrain();
+});
+applyZoomAnchor();
 
 // ---- websocket ----------------------------------------------------------------------------------
 function connect() {

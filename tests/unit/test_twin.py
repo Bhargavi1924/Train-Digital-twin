@@ -385,3 +385,17 @@ def test_all_bridges_and_tunnels_of_high_speed_lines_are_offered_before_any_read
     client = TestClient(create_app(TwinService(state, "localhost", 1)))
 
     assert client.get("/api/structures").json() == [{"kind": "tunnel", "path": [[40.0, -3.0]]}]
+
+
+def test_a_colour_is_decided_by_share_only_after_leaving_and_never_goes_back():
+    segment = TrackSegment(0, [])
+    for flagged in (True, False, False, False, False):  # 20 % so far, but the train is inside
+        segment.add_window(20.0, 100.0, flagged)
+    assert segment.state is Health.NORMAL
+
+    segment.close()
+    assert segment.state is Health.ELEVATED
+
+    for _ in range(100):  # a late result cannot turn it green again
+        segment.add_window(20.0, 100.0, False)
+    assert segment.state is Health.ELEVATED

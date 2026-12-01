@@ -23,7 +23,7 @@ batches every 20 ms and scores the finished vibration windows in one model call.
 | Train | position, speed, speed reliability, motion state, distance, current segment | `gps/lat`, `gps/lon` |
 | Train | altitude, heading | `gps/alt`, `nav/heading` |
 | Track segment (2 km) | path, vibration RMS, speed, windows scored and flagged, health | `imu/accel_*` with position |
-| Cabin environment | temperature, humidity, pressure, validity | `env/*` |
+| Environmental variables (at the monitoring unit; its place in the train is not documented) | temperature, humidity, pressure, validity | `env/*` |
 | Sensor | last raw value, age, failed checks | every topic |
 
 `imu/gyro_*` tells whether the sensor itself is being moved. `mag/*` is received and checked but
@@ -38,6 +38,8 @@ counted in kilometres from Madrid).
 - Segment health: pending (fewer than 3 scored windows) → normal / elevated (at least 10 % flagged)
   / anomalous (at least 30 % flagged and 2 windows). A segment crossed faster than 350 km/h on
   average becomes *GPS unreliable*; the segments next to it are marked location uncertain.
+- The share of flagged windows counts once the train has left the segment (while inside, it swings
+  with every second), and a segment never returns to a milder level.
 - A segment with an alert is at least *elevated*, and with a serious alert *anomalous*, whatever its
   share of flagged windows. The dashboard calls these two levels *warning* and *serious*, the same
   colours as the alarm circles.

@@ -74,7 +74,9 @@ main {
   min-width: 190px;
 }
 
-.train-box { top: 10px; right: 10px; }
+.train-box { top: 10px; right: 10px; width: 240px; }
+.box.train-box dl { grid-template-columns: auto minmax(0, 1fr); }
+.train-box dt, .train-box dd { white-space: nowrap; }
 .box h3 { margin: 0; padding: 5px 10px; background: #1c1c1c; color: var(--ink); }
 .box dl { display: grid; grid-template-columns: auto auto; gap: 3px 12px; margin: 0; padding: 7px 10px; }
 .box dt { color: var(--mute); }
