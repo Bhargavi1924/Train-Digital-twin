@@ -19,6 +19,7 @@ export function applyTrain(train) {
   $("k-alt").textContent = train.altitude === null ? "-" : `${train.altitude.toFixed(0)} m`;
   $("k-dist").textContent = `${train.distance_km} km`;
   if (train.lat === null) return;
+  $("k-pos-label").textContent = train.adjusted ? "Position (adj.)" : "Position";
   $("k-pos").textContent = `${train.lat.toFixed(4)}, ${train.lon.toFixed(4)}`;
   moveTrain(train.lat, train.lon);
 }

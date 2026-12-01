@@ -439,3 +439,57 @@ def test_positions_that_jump_are_not_drawn_and_make_the_segment_unreliable():
     longest = max((b[0] - a[0]) * METRES_PER_DEGREE for a, b in drawn)
     assert longest < 250, "no line across the jump"
     assert segment.to_dict()["path"], "drawing continues after the jump"
+
+
+def straight_track():
+    """A mapped line running north along the synthetic route, a point every 50 m."""
+    return TrackGeometry([[40.0 + m / METRES_PER_DEGREE, -3.0, 0.0, 1] for m in range(0, 3000, 50)])
+
+
+def drive(state, seconds, lon):
+    for i in range(int(seconds * HZ)):
+        second = i / HZ
+        lat = 40.0 + SPEED_MS * second / METRES_PER_DEGREE
+        for name, value in (("gps/lat", lat), ("gps/lon", lon)):
+            state.handle(name, {"ts": timestamp(second), "v": value, "seq": i + 1})
+
+
+def east_of_the_line(metres):
+    return -3.0 + metres / (METRES_PER_DEGREE * 0.766)
+
+
+def test_a_position_near_the_track_is_shown_as_measured():
+    state = TwinState(track=straight_track())
+    drive(state, 15, east_of_the_line(20))
+    assert state.train.lon == east_of_the_line(20)
+    assert not state.train.adjusted
+
+
+def test_a_position_too_far_from_the_track_is_moved_onto_it():
+    state = TwinState(track=straight_track())
+    drive(state, 15, east_of_the_line(100))
+    assert state.train.lon == -3.0
+    assert state.train.adjusted
+    assert all(p[1] == -3.0 for part in state.segments[0].to_dict()["path"] for p in part)
+    assert not state.segments[0].gps_unreliable
+    # the check still records what was measured
+    assert state.quality.counts["gps/lat"]["off_track"] >= 14
+    assert state.sensors["gps/lon"][1] == east_of_the_line(100)
+
+
+def test_a_position_with_no_track_to_move_onto_makes_the_segment_unreliable():
+    state = TwinState(track=straight_track())
+    drive(state, 15, east_of_the_line(500))
+    assert not state.train.adjusted
+    assert state.segments[0].gps_problem == "far from the mapped track"
+    assert state.segments[0].state is Health.GPS_UNRELIABLE
+
+
+def test_coordinates_outside_the_route_are_not_used():
+    state = TwinState()
+    for seq, (lat, lon) in enumerate([(40.4, -3.7), (999.0, 0.0), (0.0, 0.0)], start=1):
+        ts = timestamp(seq)
+        state.handle("gps/lat", {"ts": ts, "v": lat, "seq": seq})
+        state.handle("gps/lon", {"ts": ts, "v": lon, "seq": seq})
+    assert (state.train.lat, state.train.lon) == (40.4, -3.7)
+    assert state.quality.counts["gps/lat"]["out_of_range"] == 2

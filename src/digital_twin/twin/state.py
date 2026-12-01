@@ -13,6 +13,7 @@ from collections import deque
 from dataclasses import dataclass
 
 from ..config import (
+    ADJUST_EVERY_M,
     ALERT_COOLDOWN_S,
     ALERT_MIN_FLAGS,
     ALERT_WINDOW_COUNT,
@@ -21,6 +22,9 @@ from ..config import (
     JUMP_WINDOW_S,
     MOTION_HOLD_COUNT,
     NEAR_ALARM_M,
+    OFF_TRACK_HOLD_S,
+    OFF_TRACK_M,
+    OFFSET_SEARCH_M,
     REPLAY_SPEED_MAX,
     REPLAY_SPEED_MIN,
     SEGMENT_LEN_M,
@@ -108,6 +112,11 @@ class TwinState:
         self._checked_at: tuple[float, float] | None = None
         self._recent_positions: deque[tuple[float, float, float]] = deque()
         self._jumping = False
+        self._offset_checked_t: float | None = None
+        # measured position last compared with the map, and where it was moved to (if it was)
+        self._compared: tuple[float, float] | None = None
+        self._moved_to: tuple[float, float] | None = None
+        self._off_track_since: float | None = None
         self._last_motion_eval: float | None = None
         self._candidate, self._candidate_count = None, 0
 
@@ -250,19 +259,60 @@ class TwinState:
             if self.quality.counts["gps/lat"][Issue.GPS_JUMP] == 1:
                 self._event(t, "quality", "GPS positions imply an impossible speed: speed held")
         train = self.train
-        train.lat, train.lon = lat, lon
+        shown_lat, shown_lon = self._on_track(lat, lon)
+        train.lat, train.lon = shown_lat, shown_lon
+        train.adjusted = self._moved_to is not None
         train.speed_kmh = round(speed.speed_kmh, 1)
         train.speed_reliable = speed.reliable
         train.distance_km = round(speed.cum_m / 1000, 3)
         jumped_before, self._jumping = self._jumping, self._is_jumping(t, lat, lon)
         if jumped_before and not self._jumping and self.current:
             self.current.break_path()  # do not draw a line across the jump
-        self._locate(t, lat, lon, speed.cum_m)
+        self._locate(t, shown_lat, shown_lon, speed.cum_m)
         if self._jumping:
             self._mark_jump(t, self.current)
         else:
-            self._read_track(lat, lon)
+            self._read_track(shown_lat, shown_lon)
+        self._check_against_track(t, lat, lon)
         self._evaluate_motion(t, speed)
+
+    def _on_track(self, lat: float, lon: float) -> tuple[float, float]:
+        """The position to show: the measured one, or the nearest point of the mapped track if
+        the measured one is too far from any track. Speed and distance use the measured one."""
+        if self.track is None:
+            return lat, lon
+        last = self._compared
+        if last is None or haversine_m(*last, lat, lon) >= ADJUST_EVERY_M:
+            self._compared = (lat, lon)
+            self._moved_to = (
+                None
+                if self.track.has_track(lat, lon, OFF_TRACK_M)
+                else self.track.nearest_point(lat, lon, OFFSET_SEARCH_M)
+            )
+        return self._moved_to or (lat, lon)
+
+    def _check_against_track(self, t: float, lat: float, lon: float) -> None:
+        """Once per second: counts measured positions off the mapped railway. Where there is no
+        track near enough to move them onto, the segment becomes GPS unreliable."""
+        if self.track is None:
+            return
+        if self._offset_checked_t is not None and t - self._offset_checked_t < 1.0:
+            return
+        self._offset_checked_t = t
+        if self.track.has_track(lat, lon, OFF_TRACK_M):
+            self._off_track_since = None
+            return
+        self.quality.record("gps/lat", Issue.OFF_TRACK)
+        if self.track.has_track(lat, lon, OFFSET_SEARCH_M):
+            self._off_track_since = None
+            return
+        if self._off_track_since is None:
+            self._off_track_since = t
+        segment = self.current
+        if t - self._off_track_since >= OFF_TRACK_HOLD_S and not segment.gps_unreliable:
+            segment.mark_gps_unreliable("far from the mapped track")
+            self._touch(segment)
+            self._unreliable_from(t, segment)
 
     def _is_jumping(self, t: float, lat: float, lon: float) -> bool:
         """Has the position moved further in the last moment than a train can?"""
@@ -288,7 +338,7 @@ class TwinState:
             self._event(
                 t,
                 "quality",
-                f"GPS unreliable from segment {segment.id}: positions jump, "
+                f"GPS unreliable from segment {segment.id}: {segment.gps_problem}, "
                 "vibration there cannot be located",
             )
 

@@ -30,7 +30,7 @@ export function applySegment(segment) {
 function describeSegment(segment) {
   let warning = "";
   if (segment.state === "gps_unreliable") {
-    warning = "<br><b>GPS positions jump here: location not trustworthy</b>";
+    warning = `<br><b>GPS ${segment.gps_problem}: location not trustworthy</b>`;
   } else if (segment.location_uncertain) {
     warning = "<br><b>Next to unreliable GPS: location of the vibration uncertain</b>";
   }

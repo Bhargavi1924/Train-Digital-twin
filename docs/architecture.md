@@ -43,6 +43,11 @@ counted in kilometres from Madrid).
 - Positions moving more than 150 m within a second are *jumping* (seen after tunnels, where the
   receiver fills in a straight line). They are not drawn or matched to the track, and the segment
   becomes GPS unreliable. The raw readings stay as received.
+- **GPS validation.** Latitude and longitude outside a box around the route fail the arrival check.
+  A position more than 50 m from any mapped railway is counted as *off track*, and the position
+  shown (train, route line, alarms) is moved to the nearest track point, up to 200 m away; the
+  dashboard then says "Position (adj.)". With no track within 200 m for 5 s the segment becomes GPS
+  unreliable. Raw readings, speed, distance and the model use the measured values.
 - A segment with an alert is at least *elevated*, and with a serious alert *anomalous*, whatever its
   share of flagged windows. The dashboard calls these two levels *warning* and *serious*, the same
   colours as the alarm circles.

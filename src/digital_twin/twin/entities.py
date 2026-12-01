@@ -59,6 +59,7 @@ class Train:
     distance_km: float = 0.0
     segment: int | None = None
     curvature: float | None = None  # of the mapped track at this position, 1/km
+    adjusted: bool = False  # lat, lon were moved onto the mapped track
 
     def to_dict(self) -> dict:
         radius = None if self.curvature is None else radius_of(self.curvature)
@@ -85,7 +86,8 @@ class TrackSegment:
     speed_sum: float = 0.0
     curvatures: list[float] = field(default_factory=list, repr=False)  # of the mapped track, 1/km
     gps_speed_kmh: float | None = None  # average from entry to exit, set when the train leaves
-    gps_unreliable: bool = False  # positions jumped across this segment
+    gps_unreliable: bool = False  # the positions in this segment cannot be trusted
+    gps_problem: str | None = None  # why not
     location_uncertain: bool = False  # next to an unreliable segment
     closed: bool = False  # the train has left: the share of unusual seconds is final
     breaks: list[int] = field(default_factory=list, repr=False)  # path indexes after a gap
@@ -116,8 +118,9 @@ class TrackSegment:
         self.serious_alerts += 1
         self._update()
 
-    def mark_gps_unreliable(self) -> None:
+    def mark_gps_unreliable(self, problem: str = "positions jump") -> None:
         self.gps_unreliable = True
+        self.gps_problem = self.gps_problem or problem
         self._update()
 
     def close(self) -> None:
@@ -185,6 +188,7 @@ class TrackSegment:
             "speed_kmh": round(self.speed_sum / n, 1),
             "gps_speed_kmh": None if self.gps_speed_kmh is None else round(self.gps_speed_kmh),
             "location_uncertain": self.location_uncertain,
+            "gps_problem": self.gps_problem,
             **bend_fields(self.radius_m),
             "path": self.path_parts(),
         }

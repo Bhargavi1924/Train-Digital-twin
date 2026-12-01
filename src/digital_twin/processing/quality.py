@@ -24,6 +24,7 @@ class Issue(StrEnum):
     LOST_MESSAGE = "lost_message"
     REDELIVERED = "redelivered"
     GPS_JUMP = "gps_jump"  # raised by the speed estimator
+    OFF_TRACK = "off_track"  # raised by the twin: far from any mapped railway
 
 
 # Issues that keep a reading out of the derived state.

@@ -50,7 +50,7 @@ class TrackGeometry:
         `structures`: {"kind": "bridge" | "tunnel", "path": [[lat, lon], ...],
         "points": [[lat, lon], ...] closely spaced}. `switches`: [lat, lon] of points."""
         self.structures = structures or []
-        self._track = PointGrid((p[0], p[1], (p[3] == 0, p[2])) for p in points)
+        self._track = PointGrid((p[0], p[1], (p[3] == 0, p[2], (p[0], p[1]))) for p in points)
         self._structures = PointGrid(
             (lat, lon, index)
             for index, structure in enumerate(self.structures)
@@ -78,7 +78,18 @@ class TrackGeometry:
         track is mapped within `within_m` of the position."""
         near = [
             (conventional, distance, curvature)
-            for distance, (conventional, curvature) in self._track.near(lat, lon, within_m)
+            for distance, (conventional, curvature, _) in self._track.near(lat, lon, within_m)
+        ]
+        return min(near)[2] if near else None
+
+    def has_track(self, lat: float, lon: float, within_m: float) -> bool:
+        return next(self._track.near(lat, lon, within_m), None) is not None
+
+    def nearest_point(self, lat: float, lon: float, within_m: float) -> tuple[float, float] | None:
+        """The closest stored point of a track (one every 50 m), high-speed lines first."""
+        near = [
+            (conventional, distance, point)
+            for distance, (conventional, _, point) in self._track.near(lat, lon, within_m)
         ]
         return min(near)[2] if near else None
 

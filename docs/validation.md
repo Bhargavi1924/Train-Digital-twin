@@ -73,6 +73,13 @@ whole recording lies a median 3.5 m from the nearest mapped track; 96 % within 2
 one makes the fit look better, and neither source is proven exact. Between 08:26 and 08:36 the fit
 is weaker (median 15 m), cause unknown.
 
+**Live check and adjustment.** The twin makes the same comparison while running and calls a
+position *off track* beyond 50 m. The limit was set on the training period (99 % within 26 m, never
+beyond 50 m for more than 1 s). In the replayed period 107 of 5,462 seconds (2 %) are off track,
+most of them single seconds; the longer stretches are between 08:33 and 08:36. The position shown is
+then moved to the nearest track point. This assumes the map is right, and with parallel tracks it
+may pick the wrong one. Distances are to track points stored every 50 m.
+
 **Track bend.** Sections called straight turn a median 1 degree on the GPS path, gentle curves 9 and
 tight curves 23, so the mapped bend and the GPS agree in order.
 

@@ -36,7 +36,7 @@
         <h3>Train</h3>
         <dl>
           <dt>Time</dt><dd id="clock">-</dd>
-          <dt>Position</dt><dd id="k-pos">-</dd>
+          <dt id="k-pos-label">Position</dt><dd id="k-pos">-</dd>
           <dt id="k-speed-label">Speed</dt><dd id="k-speed">-</dd>
           <dt>Motion</dt><dd id="k-state">-</dd>
           <dt>Altitude</dt><dd id="k-alt">-</dd>
@@ -132,10 +132,10 @@
     </div>
     <div class="controls" id="speed"><span class="muted">speed</span></div>
     <div class="bar"><div id="prog"></div></div>
-    <div class="muted" id="replay">-</div>
   </section>
   <details class="panel">
     <summary>Sensor readings and data checks</summary>
+    <p class="muted" id="replay">-</p>
     <table id="sensors"></table>
   </details>
   <p class="muted">Track geometry &copy; OpenStreetMap contributors (ODbL).</p>

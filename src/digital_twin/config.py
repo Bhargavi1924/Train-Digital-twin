@@ -3,6 +3,8 @@
 # ---- incoming data checks -----------------------------------------------------------------
 # Readings outside these ranges are reported and not used for derived state.
 VALID_RANGE: dict[str, tuple[float, float]] = {
+    "gps/lat": (40.0, 42.0),  # a box around the Madrid - Barcelona route
+    "gps/lon": (-4.0, 2.5),
     "gps/alt": (-100.0, 3000.0),  # the recording starts at -418 m (no GPS fix yet)
     "env/temperature": (0.0, 60.0),
     "env/humidity": (0.0, 100.0),
@@ -32,6 +34,13 @@ SEGMENT_PATH_STEP_M = 100.0  # spacing of the points drawn on the map
 JUMP_WINDOW_S = 1.0
 JUMP_DISTANCE_M = 150.0
 STOP_SPEED_MS = 1.0
+# GPS compared with the mapped track. 99 % of the training period is within 26 m of a track and it
+# is never further than 50 m for more than 1 s. Further away, the position shown is moved onto the
+# track; the measured values are kept.
+OFF_TRACK_M = 50.0
+OFF_TRACK_HOLD_S = 5.0  # no track to move onto for this long: the segment is GPS unreliable
+OFFSET_SEARCH_M = 200.0  # a position is moved at most this far
+ADJUST_EVERY_M = 5.0  # compared with the map again after this much movement
 # Bend of a segment, from the mapped track (OpenStreetMap). The levels are our own choice.
 TRACK_MATCH_M = 50.0  # a position further than this from any mapped track is not matched
 TRACK_READ_EVERY_M = 25.0  # the bend at the train's position is read again after this distance

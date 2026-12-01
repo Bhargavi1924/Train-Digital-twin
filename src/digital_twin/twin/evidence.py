@@ -38,7 +38,7 @@ def reliability_notes(
     """Reasons to trust the judgement less, in plain words."""
     notes = []
     if segment is not None and segment.gps_unreliable:
-        notes.append("GPS is unreliable in this section: the position cannot be trusted.")
+        notes.append(f"GPS is unreliable in this section ({segment.gps_problem}).")
     elif segment is not None and segment.location_uncertain:
         notes.append("Next to unreliable GPS: the position is uncertain.")
     disturbed = sum(w["disturbed"] for w in windows)
