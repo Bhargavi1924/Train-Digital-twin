@@ -40,7 +40,10 @@ function renderAlert(data) {
     ["Time", `${alert.clock} UTC`],
     ["Score (limit)", `${alert.score.toFixed(3)} (${data.threshold.toFixed(3)})`],
     ["Vibration RMS", `${alert.rms} mg`],
+    [alert.adjusted ? "GPS position (adj.)" : "GPS position",
+      `${alert.lat.toFixed(5)}, ${alert.lon.toFixed(5)}`],
     ["Speed", `${alert.speed_kmh} km/h`],
+    ["Motion", alert.motion ?? "-"],
     ["Track bend", bendText(section)],
     ["On the map", alert.near.join(", ") || "no bridge, tunnel or points nearby"],
   ]);

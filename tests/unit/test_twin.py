@@ -422,6 +422,17 @@ def test_every_import_of_the_dashboard_modules_is_served_and_exported():
                 assert re.search(declared, seen[module]), (wanted, module)
 
 
+def test_an_alarm_says_where_the_train_was_and_how_it_moved():
+    state = TwinState(FakeModel())
+    feed(state, 60, rough=lambda s: 25 <= s < 35)
+
+    alert = state.alerts[0]
+    assert alert["lat"] == pytest.approx(40.0 + SPEED_MS * 26 / METRES_PER_DEGREE, abs=0.002)
+    assert alert["lon"] == -3.0
+    assert alert["adjusted"] is False
+    assert alert["motion"] == "cruising"
+
+
 def test_positions_that_jump_are_not_drawn_and_make_the_segment_unreliable():
     state = TwinState()
     # steady driving, then 600 m within half a second (30 m per reading), then steady again

@@ -60,6 +60,8 @@ class _PendingWindow:
     segment: TrackSegment | None
     position: tuple[float | None, float | None]  # where the train was when the window ended
     disturbed: bool = False  # the sensor was being moved
+    motion: str | None = None  # of the train when the window ended
+    adjusted: bool = False  # `position` was moved onto the mapped track
 
 
 class TwinState:
@@ -218,7 +220,14 @@ class TwinState:
 
     def _queue_window(self, window: Window) -> None:
         """A window can be judged once the next one shows the sensor was not about to move."""
-        item = _PendingWindow(window, self.current, (self.train.lat, self.train.lon))
+        train = self.train
+        item = _PendingWindow(
+            window,
+            self.current,
+            (train.lat, train.lon),
+            motion=train.state,
+            adjusted=train.adjusted,
+        )
         released = self.disturbance.add(item, window.gyro_max)
         if released:
             self._release(released)
@@ -548,6 +557,8 @@ class TwinState:
             "clock": format_utc(item.window.t1),
             "lat": lat,
             "lon": lon,
+            "adjusted": item.adjusted,
+            "motion": item.motion,
             "rms": round(item.window.features[0], 1),
             "speed_kmh": round(item.window.speed_kmh, 1),
             "seg": item.segment.id if item.segment else None,
