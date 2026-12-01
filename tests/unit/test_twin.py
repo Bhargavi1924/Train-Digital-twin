@@ -182,7 +182,7 @@ def test_health_and_dashboard(api):
     assert client.get("/api/health").status_code == 503
     service.subscribed.set()
     assert client.get("/api/health").status_code == 200
-    for path in ("/", "/static/app.js", "/static/style.css"):
+    for path in ("/", "/dashboard/js/main.js", "/dashboard/style.css"):
         assert client.get(path).status_code == 200
 
 
@@ -334,7 +334,7 @@ def test_evidence_endpoint():
 def test_browsers_are_told_to_check_for_new_dashboard_files():
     client = TestClient(create_app(TwinService(TwinState(), "localhost", 1)))
 
-    for path in ("/", "/static/app.js"):
+    for path in ("/", "/dashboard/js/main.js"):
         assert client.get(path).headers["cache-control"] == "no-cache"
 
 
@@ -343,8 +343,8 @@ def test_the_page_addresses_script_and_style_by_their_content():
 
     page = client.get("/").text
 
-    assert re.search(r"/static/app\.js\?v=[0-9a-f]{8}", page)
-    assert re.search(r"/static/style\.css\?v=[0-9a-f]{8}", page)
+    assert re.search(r"/dashboard/js/main\.js\?v=[0-9a-f]{8}", page)
+    assert re.search(r"/dashboard/style\.css\?v=[0-9a-f]{8}", page)
 
 
 def test_bend_here_is_known_at_once_and_an_alarm_lists_what_is_near():
@@ -399,3 +399,43 @@ def test_a_colour_is_decided_by_share_only_after_leaving_and_never_goes_back():
     for _ in range(100):  # a late result cannot turn it green again
         segment.add_window(20.0, 100.0, False)
     assert segment.state is Health.ELEVATED
+
+
+def test_every_import_of_the_dashboard_modules_is_served_and_exported():
+    client = TestClient(create_app(TwinService(TwinState(), "localhost", 1)))
+    seen, queue = {}, ["main.js"]
+    while queue:
+        name = queue.pop()
+        if name in seen:
+            continue
+        reply = client.get(f"/dashboard/js/{name}")
+        assert reply.status_code == 200, name
+        seen[name] = reply.text
+        queue += re.findall(r'from "\./([\w.]+)"', reply.text)
+
+    for code in seen.values():
+        for names, module in re.findall(r'import \{([^}]+)\} from "\./([\w.]+)"', code):
+            for wanted in names.split(","):
+                declared = (
+                    rf"export (?:async )?(?:function|const|let) {re.escape(wanted.strip())}(?!\w)"
+                )
+                assert re.search(declared, seen[module]), (wanted, module)
+
+
+def test_positions_that_jump_are_not_drawn_and_make_the_segment_unreliable():
+    state = TwinState()
+    # steady driving, then 600 m within half a second (30 m per reading), then steady again
+    jump = lambda s: SPEED_MS * s + 600 * min(max((s - 10) / 0.5, 0), 1)  # noqa: E731
+    feed(state, 20, position=jump)
+
+    segment = state.segments[1]  # 1 km segments here: the jump runs from 500 m to 1100 m
+    assert state.segments[0].gps_unreliable
+    drawn = [
+        p
+        for s in state.segments.values()
+        for part in s.to_dict()["path"]
+        for p in zip(part, part[1:], strict=False)
+    ]
+    longest = max((b[0] - a[0]) * METRES_PER_DEGREE for a, b in drawn)
+    assert longest < 250, "no line across the jump"
+    assert segment.to_dict()["path"], "drawing continues after the jump"

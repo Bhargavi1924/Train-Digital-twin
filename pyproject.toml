@@ -28,7 +28,7 @@ version = { attr = "digital_twin.__version__" }
 where = ["src"]
 
 [tool.setuptools.package-data]
-"digital_twin.twin" = ["static/*"]
+"digital_twin.twin" = ["dashboard/*", "dashboard/js/*"]
 "digital_twin.track" = ["railway.json.gz"]
 
 [tool.ruff]

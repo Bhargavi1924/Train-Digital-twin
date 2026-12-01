@@ -40,6 +40,9 @@ counted in kilometres from Madrid).
   average becomes *GPS unreliable*; the segments next to it are marked location uncertain.
 - The share of flagged windows counts once the train has left the segment (while inside, it swings
   with every second), and a segment never returns to a milder level.
+- Positions moving more than 150 m within a second are *jumping* (seen after tunnels, where the
+  receiver fills in a straight line). They are not drawn or matched to the track, and the segment
+  becomes GPS unreliable. The raw readings stay as received.
 - A segment with an alert is at least *elevated*, and with a serious alert *anomalous*, whatever its
   share of flagged windows. The dashboard calls these two levels *warning* and *serious*, the same
   colours as the alarm circles.

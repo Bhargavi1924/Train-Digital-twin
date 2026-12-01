@@ -47,7 +47,7 @@ src/digital_twin/
   dataset.py       reads the CSV unchanged        messaging.py   topics and payloads
   processing/      quality checks, speed, alignment, vibration features
   replay/          schedule, publisher, initial situation
-  twin/            representation model, MQTT ingest, web API, dashboard (static/)
+  twin/            representation model, MQTT ingest, web API, dashboard (dashboard/)
   ml/              training, evaluation and the anomaly model
 tests/             unit and integration tests
 docker/            broker configuration
@@ -61,7 +61,7 @@ docs/              design notes
 | 3 Representation model | `twin/entities.py`, `twin/state.py` ([notes](docs/architecture.md)) |
 | Second data source: track geometry | `track/` (© OpenStreetMap contributors, ODbL) |
 | 4 Machine learning | `ml/`, `processing/features.py` ([validation](docs/validation.md)) |
-| 5 Visualisation | `twin/static/`, `twin/api.py` |
+| 5 Visualisation | `twin/dashboard/`, `twin/api.py` |
 | 6 Docker | `Dockerfile`, `compose.yaml` |
 
 ## Sensor streams

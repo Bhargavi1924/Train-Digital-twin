@@ -14,18 +14,19 @@ from pydantic import BaseModel, Field
 from ..config import REPLAY_SPEED_MAX, REPLAY_SPEED_MIN
 from .service import TwinService
 
-STATIC = Path(__file__).parent / "static"
+DASHBOARD = Path(__file__).parent / "dashboard"
 PUSH_EVERY_S = 0.25
 ONLINE_STATES = ("waiting", "running", "stopped", "finished")  # the replay accepts commands
 
 
 def dashboard_page() -> str:
-    """index.html with the script and style addressed by their content, so a browser can never
-    combine the page with an outdated copy of either."""
-    page = (STATIC / "index.html").read_text(encoding="utf-8")
-    for name in ("app.js", "style.css"):
-        version = hashlib.sha256((STATIC / name).read_bytes()).hexdigest()[:8]
-        page = page.replace(f"/static/{name}", f"/static/{name}?v={version}")
+    """index.html with the main script and the style addressed by their content, so a browser
+    cannot combine the page with a copy it cached earlier. The modules the main script imports
+    are revalidated because of the Cache-Control header below."""
+    page = (DASHBOARD / "index.html").read_text(encoding="utf-8")
+    for name in ("js/main.js", "style.css"):
+        version = hashlib.sha256((DASHBOARD / name).read_bytes()).hexdigest()[:8]
+        page = page.replace(f"/dashboard/{name}", f"/dashboard/{name}?v={version}")
     return page
 
 
@@ -47,7 +48,7 @@ def create_app(service: TwinService) -> FastAPI:
         service.stop()
 
     app = FastAPI(title="Train digital twin", lifespan=lifespan)
-    app.mount("/static", StaticFiles(directory=STATIC), name="static")
+    app.mount("/dashboard", StaticFiles(directory=DASHBOARD), name="dashboard")
 
     @app.middleware("http")
     async def revalidate(request, call_next):

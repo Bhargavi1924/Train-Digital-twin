@@ -27,6 +27,10 @@ SEGMENT_LEN_M = 2000.0
 # be located. A little above MAX_SPEED_KMH because positions arrive in steps.
 SEGMENT_MAX_SPEED_KMH = 350.0
 SEGMENT_PATH_STEP_M = 100.0  # spacing of the points drawn on the map
+# Positions moving further than this within the window are jumping (e.g. the receiver filling in a
+# straight line after a tunnel): they are not drawn or matched to the track. 150 m/s = 540 km/h.
+JUMP_WINDOW_S = 1.0
+JUMP_DISTANCE_M = 150.0
 STOP_SPEED_MS = 1.0
 # Bend of a segment, from the mapped track (OpenStreetMap). The levels are our own choice.
 TRACK_MATCH_M = 50.0  # a position further than this from any mapped track is not matched

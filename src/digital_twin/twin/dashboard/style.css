@@ -64,7 +64,7 @@ main {
 .side .alarms { flex: none; display: flex; flex-direction: column; height: 210px; }
 .side .charts { flex: 1; }
 .map-wrap { position: relative; flex: 1; min-height: 0; }
-#map { position: absolute; inset: 0; border-radius: 4px; }
+#map { position: absolute; inset: 0; border-radius: 4px; background: #f2efe9; }
 
 .box {
   position: absolute;

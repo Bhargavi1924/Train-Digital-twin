@@ -17,6 +17,8 @@ from ..config import (
     ALERT_MIN_FLAGS,
     ALERT_WINDOW_COUNT,
     GAP_S,
+    JUMP_DISTANCE_M,
+    JUMP_WINDOW_S,
     MOTION_HOLD_COUNT,
     NEAR_ALARM_M,
     REPLAY_SPEED_MAX,
@@ -104,6 +106,8 @@ class TwinState:
         self._out_of_range = False  # speed above what the model was trained on
         self._initialised = False
         self._checked_at: tuple[float, float] | None = None
+        self._recent_positions: deque[tuple[float, float, float]] = deque()
+        self._jumping = False
         self._last_motion_eval: float | None = None
         self._candidate, self._candidate_count = None, 0
 
@@ -250,9 +254,43 @@ class TwinState:
         train.speed_kmh = round(speed.speed_kmh, 1)
         train.speed_reliable = speed.reliable
         train.distance_km = round(speed.cum_m / 1000, 3)
+        jumped_before, self._jumping = self._jumping, self._is_jumping(t, lat, lon)
+        if jumped_before and not self._jumping and self.current:
+            self.current.break_path()  # do not draw a line across the jump
         self._locate(t, lat, lon, speed.cum_m)
-        self._read_track(lat, lon)
+        if self._jumping:
+            self._mark_jump(t, self.current)
+        else:
+            self._read_track(lat, lon)
         self._evaluate_motion(t, speed)
+
+    def _is_jumping(self, t: float, lat: float, lon: float) -> bool:
+        """Has the position moved further in the last moment than a train can?"""
+        recent = self._recent_positions
+        recent.append((t, lat, lon))
+        while t - recent[0][0] > JUMP_WINDOW_S:
+            recent.popleft()
+        return haversine_m(recent[0][1], recent[0][2], lat, lon) > JUMP_DISTANCE_M
+
+    def _mark_jump(self, t: float, segment: TrackSegment) -> None:
+        if segment.gps_unreliable:
+            return
+        segment.mark_gps_unreliable()
+        self._touch(segment)
+        self._unreliable_from(t, segment)
+
+    def _unreliable_from(self, t: float, segment: TrackSegment) -> None:
+        """The neighbour of an unreliable segment is uncertain; say so once per stretch."""
+        before = self.segments.get(segment.id - 1)
+        if before and not before.gps_unreliable:  # start of an unreliable stretch
+            before.location_uncertain = True
+            self._touch(before)
+            self._event(
+                t,
+                "quality",
+                f"GPS unreliable from segment {segment.id}: positions jump, "
+                "vibration there cannot be located",
+            )
 
     def _locate(self, t: float, lat: float, lon: float, distance_m: float) -> None:
         """Maintains the relation Train located_on TrackSegment and the segment's map path."""
@@ -262,13 +300,18 @@ class TwinState:
             previous = self.current
             if previous:
                 self._leave(previous, t, distance_m)
-            start = previous.path[-1] if previous else point
-            self.current = self.segments[index] = TrackSegment(index, [start, point])
+            start = previous.path[-1] if previous and previous.path else point
+            path = [] if self._jumping else [start, point]
+            self.current = self.segments[index] = TrackSegment(index, path)
             self.current.location_uncertain = bool(previous and previous.gps_unreliable)
             self._entry = (t, distance_m)
-            self._match_track(self.current, lat, lon)
+            if not self._jumping:
+                self._match_track(self.current, lat, lon)
             self._touch(self.current)
-        elif haversine_m(*self.current.path[-1], lat, lon) >= SEGMENT_PATH_STEP_M:
+        elif not self._jumping and (
+            not self.current.path
+            or haversine_m(*self.current.path[-1], lat, lon) >= SEGMENT_PATH_STEP_M
+        ):
             self.current.path.append(point)
             self._match_track(self.current, lat, lon)
             self._touch(self.current)
@@ -300,19 +343,10 @@ class TwinState:
             return
         segment.gps_speed_kmh = (distance_m - entry_m) / (t - entry_t) * 3.6
         self._touch(segment)
-        if segment.gps_speed_kmh <= SEGMENT_MAX_SPEED_KMH:
+        if segment.gps_speed_kmh <= SEGMENT_MAX_SPEED_KMH or segment.gps_unreliable:
             return
         segment.mark_gps_unreliable()
-        before = self.segments.get(segment.id - 1)
-        if before and not before.gps_unreliable:  # start of an unreliable stretch
-            before.location_uncertain = True
-            self._touch(before)
-            self._event(
-                t,
-                "quality",
-                f"GPS unreliable from segment {segment.id}: positions jump, "
-                "vibration there cannot be located",
-            )
+        self._unreliable_from(t, segment)
 
     def _evaluate_motion(self, t: float, speed: SpeedEstimator) -> None:
         if not speed.ready or not speed.reliable:

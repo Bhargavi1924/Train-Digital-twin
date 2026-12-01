@@ -88,6 +88,7 @@ class TrackSegment:
     gps_unreliable: bool = False  # positions jumped across this segment
     location_uncertain: bool = False  # next to an unreliable segment
     closed: bool = False  # the train has left: the share of unusual seconds is final
+    breaks: list[int] = field(default_factory=list, repr=False)  # path indexes after a gap
     state: Health = Health.PENDING
     version: int = field(default=0, repr=False)  # for sending only changes to the dashboard
 
@@ -157,6 +158,17 @@ class TrackSegment:
     def bend(self) -> str | None:
         return bend_level(self.radius_m)
 
+    def break_path(self) -> None:
+        """The next path point is not joined to the one before it."""
+        if self.path:
+            self.breaks.append(len(self.path))
+
+    def path_parts(self) -> list[list[list[float]]]:
+        """The path as unbroken lines."""
+        edges = [0, *self.breaks, len(self.path)]
+        parts = [self.path[a:b] for a, b in zip(edges[:-1], edges[1:], strict=True)]
+        return [part for part in parts if len(part) > 1]
+
     def to_dict(self) -> dict:
         n = max(self.windows, 1)
         return {
@@ -174,5 +186,5 @@ class TrackSegment:
             "gps_speed_kmh": None if self.gps_speed_kmh is None else round(self.gps_speed_kmh),
             "location_uncertain": self.location_uncertain,
             **bend_fields(self.radius_m),
-            "path": self.path,
+            "path": self.path_parts(),
         }
