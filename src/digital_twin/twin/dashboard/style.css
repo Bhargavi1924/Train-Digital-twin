@@ -225,6 +225,15 @@ footer { display: grid; gap: 8px; padding: 8px; }
   font: inherit;
 }
 
+.controls input {
+  padding: 3px 6px;
+  border-radius: 4px;
+  border: 1px solid var(--line);
+  background: var(--bg);
+  color: var(--ink);
+  font: inherit;
+}
+
 .controls button.active { background: var(--accent); border-color: var(--accent); }
 .controls button:disabled { cursor: default; opacity: 0.5; }
 .bar { flex: 1; min-width: 160px; height: 6px; border-radius: 3px; background: var(--line); }

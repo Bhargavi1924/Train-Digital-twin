@@ -8,6 +8,11 @@ Two parts, each scaled by its own training limit:
 
 The score is the larger of the two; higher is more unusual. Everything here is learned from the
 rows given to `fit`, which training takes from the period before the replay only.
+
+Vibration grows with speed. With a speed baseline, every feature is first divided by its typical
+value at the window's speed (the median of the training windows in that speed band), so "strong"
+means strong for that speed. Without it, one RMS limit holds for every speed and a fault at
+low speed has to beat the vibration of the fastest stretch of the training period.
 """
 
 import json
@@ -16,12 +21,19 @@ from pathlib import Path
 
 import numpy as np
 
-from ..config import CV_BLOCKS, PART_QUANTILE, THRESHOLD_QUANTILE
+from ..config import (
+    CV_BLOCKS,
+    MIN_BAND_WINDOWS,
+    PART_QUANTILE,
+    SPEED_BANDS_KMH,
+    SPEED_FLOOR,
+    THRESHOLD_QUANTILE,
+)
 from ..processing.features import FEATURES
 
 MODEL_FILE = "model.json"
 OLD_FILES = ("model.joblib", "meta.json")
-FORMAT = 2
+FORMAT = 3
 
 STRENGTH = "too strong"
 PATTERN = "unusual pattern"
@@ -40,15 +52,61 @@ class Assessment:
 
 
 @dataclass(frozen=True)
+class SpeedBaseline:
+    """Typical value of each feature at a given speed.
+
+    The training windows are grouped into speed bands; a band's level is the median log value of
+    each feature. Between bands the level is interpolated, outside them it stays at the nearest
+    band. No curve shape is assumed: a standing train still vibrates (air conditioning, the
+    engine), so vibration does not go to zero with speed.
+    """
+
+    speed_kmh: np.ndarray  # median speed of each band
+    level: np.ndarray  # (bands, features) median log value
+
+    @classmethod
+    def fit(cls, features: np.ndarray, speed_kmh: np.ndarray) -> "SpeedBaseline":
+        logs = np.log(features + SPEED_FLOOR)
+        band = np.digitize(speed_kmh, SPEED_BANDS_KMH)
+        centres, levels = [], []
+        for b in np.unique(band):
+            rows = band == b
+            if rows.sum() >= MIN_BAND_WINDOWS:
+                centres.append(float(np.median(speed_kmh[rows])))
+                levels.append(np.median(logs[rows], axis=0))
+        if not centres:  # too few windows in every band: one level for all speeds
+            return cls(np.array([0.0]), np.median(logs, axis=0)[None, :])
+        return cls(np.array(centres), np.array(levels))
+
+    def expected(self, speed_kmh: np.ndarray) -> np.ndarray:
+        """(n, features) typical feature values at these speeds."""
+        speed_kmh = np.asarray(speed_kmh, dtype=float)
+        columns = [
+            np.interp(speed_kmh, self.speed_kmh, self.level[:, j])
+            for j in range(self.level.shape[1])
+        ]
+        return np.exp(np.column_stack(columns))
+
+    def normalise(self, features: np.ndarray, speed_kmh: np.ndarray) -> np.ndarray:
+        return (features + SPEED_FLOOR) / self.expected(speed_kmh)
+
+
+@dataclass(frozen=True)
 class VibrationModel:
     mean: np.ndarray  # of the square-rooted shape features
     std: np.ndarray
     precision: np.ndarray  # inverse covariance
     strength_limit: float
     pattern_limit: float
+    baseline: SpeedBaseline | None = None
 
     @classmethod
-    def fit_parts(cls, features: np.ndarray) -> "VibrationModel":
+    def fit_parts(
+        cls, features: np.ndarray, speed_kmh: np.ndarray | None = None
+    ) -> "VibrationModel":
+        baseline = None if speed_kmh is None else SpeedBaseline.fit(features, speed_kmh)
+        if baseline is not None:
+            features = baseline.normalise(features, speed_kmh)
         shape = np.sqrt(features[:, _SHAPE])
         unscaled = cls(
             mean=shape.mean(axis=0),
@@ -64,10 +122,21 @@ class VibrationModel:
             unscaled.precision,
             strength_limit=float(np.quantile(strength, PART_QUANTILE)) or 1.0,
             pattern_limit=float(np.quantile(pattern, PART_QUANTILE)) or 1.0,
+            baseline=baseline,
         )
 
-    def parts(self, features: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    def normalise(self, features: np.ndarray, speed_kmh=None) -> np.ndarray:
+        """The features the model compares: divided by their typical value at that speed if the
+        model has a speed baseline, unchanged otherwise."""
+        if self.baseline is None:
+            return features
+        if speed_kmh is None:
+            raise ValueError("this model judges vibration per speed: give the speed of each window")
+        return self.baseline.normalise(features, speed_kmh)
+
+    def parts(self, features: np.ndarray, speed_kmh=None) -> tuple[np.ndarray, np.ndarray]:
         """(strength, pattern) of each row, as multiples of their training limits."""
+        features = self.normalise(features, speed_kmh)
         centred = np.sqrt(features[:, _SHAPE]) - self.mean
         distance = np.einsum("ij,jk,ik->i", centred, self.precision, centred)
         return (
@@ -75,12 +144,13 @@ class VibrationModel:
             np.sqrt(np.maximum(distance, 0.0)) / self.pattern_limit,
         )
 
-    def scores(self, features: np.ndarray) -> np.ndarray:
-        return np.maximum(*self.parts(features))
+    def scores(self, features: np.ndarray, speed_kmh=None) -> np.ndarray:
+        return np.maximum(*self.parts(features, speed_kmh))
 
-    def assess(self, features: np.ndarray) -> list[Assessment]:
-        strength, pattern = self.parts(features)
-        deviation = np.abs(np.sqrt(features[:, _SHAPE]) - self.mean) / np.maximum(self.std, 1e-9)
+    def assess(self, features: np.ndarray, speed_kmh=None) -> list[Assessment]:
+        strength, pattern = self.parts(features, speed_kmh)
+        shape = np.sqrt(self.normalise(features, speed_kmh)[:, _SHAPE])
+        deviation = np.abs(shape - self.mean) / np.maximum(self.std, 1e-9)
         # the shape features are three standard deviations then three peaks, each in x, y, z
         axes = (deviation[:, :3] + deviation[:, 3:]).argmax(axis=1)
         return [
@@ -102,17 +172,25 @@ def blocks(n: int, count: int = CV_BLOCKS) -> np.ndarray:
 
 
 def fit(
-    features: np.ndarray, quantile: float = THRESHOLD_QUANTILE
+    features: np.ndarray,
+    quantile: float = THRESHOLD_QUANTILE,
+    speed_kmh: np.ndarray | None = None,
 ) -> tuple[VibrationModel, float, list[float]]:
-    """Returns (model, threshold, share flagged in each held-out block)."""
+    """Returns (model, threshold, share flagged in each held-out block). With `speed_kmh` the
+    model gets a speed baseline (see the module docstring)."""
     block = blocks(len(features))
     held_out = np.empty(len(features))
+
+    def speed(rows):
+        return None if speed_kmh is None else speed_kmh[rows]
+
     for k in range(CV_BLOCKS):
-        part = VibrationModel.fit_parts(features[block != k])
-        held_out[block == k] = part.scores(features[block == k])
+        fold, rest = block == k, block != k
+        part = VibrationModel.fit_parts(features[rest], speed(rest))
+        held_out[fold] = part.scores(features[fold], speed(fold))
     threshold = float(np.quantile(held_out, 1 - quantile))
     rates = [float((held_out[block == k] > threshold).mean()) for k in range(CV_BLOCKS)]
-    return VibrationModel.fit_parts(features), threshold, rates
+    return VibrationModel.fit_parts(features, speed_kmh), threshold, rates
 
 
 def read_meta(model_dir: str) -> dict | None:
@@ -139,12 +217,16 @@ class AnomalyModel:
         self.meta = meta
         self.threshold: float = meta["threshold"]
         parameters = meta["parameters"]
+        baseline = parameters.get("speed_baseline")
         self.model = VibrationModel(
             mean=np.array(parameters["mean"]),
             std=np.array(parameters["std"]),
             precision=np.array(parameters["precision"]),
             strength_limit=parameters["strength_limit"],
             pattern_limit=parameters["pattern_limit"],
+            baseline=None
+            if baseline is None
+            else SpeedBaseline(np.array(baseline["speed_kmh"]), np.array(baseline["level"])),
         )
 
     @classmethod
@@ -152,6 +234,15 @@ class AnomalyModel:
         meta = read_meta(model_dir)
         return None if meta is None else cls(meta)
 
-    def assess(self, features: list[list[float]]) -> list[Assessment]:
+    @property
+    def by_speed(self) -> bool:
+        return self.model.baseline is not None
+
+    def assess(self, features: list[list[float]], speed_kmh: list[float]) -> list[Assessment]:
         """Judge several windows in one call."""
-        return self.model.assess(np.asarray(features, dtype=float))
+        return self.model.assess(np.asarray(features, dtype=float), np.asarray(speed_kmh, float))
+
+    def normalise(self, features: list[float], speed_kmh: float) -> list[float]:
+        """One window's features as the model and the drift monitor see them."""
+        row = self.model.normalise(np.asarray([features], dtype=float), np.asarray([speed_kmh]))
+        return row[0].tolist()

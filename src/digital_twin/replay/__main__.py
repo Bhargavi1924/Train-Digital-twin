@@ -47,9 +47,11 @@ def select_period(
         t_start = meta["train_end"]
     else:
         t_start = parse_time(start)
-    t_end = t.iloc[-1] if end == "end" else parse_time(end)
+    t_end = t.iloc[-1] if end in ("end", "") else parse_time(end)
     if duration > 0:
         t_end = min(t_end, max(t_start, t.iloc[0]) + duration)
+    if t_end <= t_start:
+        raise ValueError("the end of the period must be after its start")
     if meta is not None and t_start < meta["train_end"]:
         raise ValueError(
             "the replay must start after the training period of the model, which ends at "
@@ -89,17 +91,21 @@ def main() -> None:
             "the file goes back in time %d times; rows are sent in timestamp order",
             df.attrs["out_of_order_rows"],
         )
+    meta = read_meta(args.model_dir)
+
+    def periods(start: str, end: str, duration: float = 0.0) -> tuple[pd.DataFrame, dict]:
+        history, period = select_period(df, start, end, duration, meta)
+        if period.empty:
+            raise ValueError("no data in the selected period")
+        return period, initial_situation(history)
+
     try:
-        history, period = select_period(
-            df, args.start, args.end, args.duration, read_meta(args.model_dir)
-        )
+        period, initial = periods(args.start, args.end, args.duration)
     except ValueError as error:
         raise SystemExit(str(error)) from None
-    if period.empty:
-        raise SystemExit("no data in the selected period")
 
     client = create_client("replay")
-    replayer = Replayer(client, period, args.speed, initial_situation(history))
+    replayer = Replayer(client, period, args.speed, initial, periods=periods)
     replayer.subscribe_control()
     # If this process dies, the broker tells everyone the replay is gone.
     offline = json.dumps({"state": "offline"})

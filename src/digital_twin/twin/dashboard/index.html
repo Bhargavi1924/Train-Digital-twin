@@ -4,10 +4,10 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Train Track Digital Twin</title>
-<link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css">
+<link rel="stylesheet" href="/dashboard/vendor/leaflet/leaflet.css">
 <link rel="stylesheet" href="/dashboard/style.css">
-<script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
-<script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.1/dist/chart.umd.min.js"></script>
+<script src="/dashboard/vendor/leaflet/leaflet.js"></script>
+<script src="/dashboard/vendor/chart.umd.min.js"></script>
 <script type="module" src="/dashboard/js/main.js"></script>
 </head>
 <body>
@@ -131,6 +131,14 @@
       <button type="button" data-action="restart">&#8635; Restart</button>
     </div>
     <div class="controls" id="speed"><span class="muted">speed</span></div>
+    <form class="controls" id="period">
+      <span class="muted">period (UTC)</span>
+      <input id="p-start" size="9" placeholder="auto" aria-label="start of the period">
+      <span class="muted">to</span>
+      <input id="p-end" size="9" placeholder="end" aria-label="end of the period">
+      <button type="submit">Play</button>
+      <span class="muted" id="p-msg"></span>
+    </form>
     <div class="bar"><div id="prog"></div></div>
   </section>
   <details class="panel">

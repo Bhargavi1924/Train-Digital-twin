@@ -32,11 +32,14 @@ class FakeModel:
     def __init__(self, train_end=0.0):
         self.meta = {"train_end": train_end, "gyro_limit": 6}
 
-    def assess(self, features):
+    def assess(self, features, speed_kmh):
         return [
             Assessment(score, score, 0.0, "too strong", "x")
             for score in (2.0 if f[0] > 100 else 0.5 for f in features)
         ]
+
+    def normalise(self, features, speed_kmh):
+        return features
 
 
 def timestamp(second):
@@ -227,6 +230,17 @@ def test_control_endpoint_rejects_unknown_actions_and_an_offline_replay(api):
     assert client.post("/api/replay/control", json={"action": "pause"}).status_code == 422
     assert client.post("/api/replay/control", json={"action": "start"}).status_code == 409
     assert not requested
+
+
+def test_period_endpoint_forwards_the_period_to_the_replay(api):
+    service, client, requested = api
+    service.subscribed.set()
+    service.state.replay = {"state": "running"}
+
+    body = {"start": "2025-05-14T07:40:00Z", "end": ""}
+    assert client.post("/api/replay/period", json=body).status_code == 202
+    assert client.post("/api/replay/period", json={"start": ""}).status_code == 422
+    assert requested == [("set_period", {"start": "2025-05-14T07:40:00Z", "end": "end"})]
 
 
 def test_leftover_messages_of_an_earlier_run_are_ignored():

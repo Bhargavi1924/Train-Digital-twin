@@ -62,6 +62,10 @@ CV_BLOCKS = 5  # contiguous blocks for the cross-validation that sets the thresh
 THRESHOLD_QUANTILE = 0.01  # share of held-out training windows above the anomaly threshold
 PART_QUANTILE = 0.995  # training quantile that scales the strength and pattern parts
 GYRO_LIMIT_FACTOR = 2.0  # sensor disturbed above this times the largest training rotation
+BY_SPEED = False  # per speed band was tried and found worse here (docs/validation.md)
+SPEED_FLOOR = 1e-3  # mg, keeps log() finite for a silent axis
+SPEED_BANDS_KMH = (5, 40, 80, 120, 160, 200, 240, 280)  # edges; the first band is "standing"
+MIN_BAND_WINDOWS = 20  # a band with fewer training windows gets no level of its own
 
 # ---- anomaly alerts and drift ----------------------------------------------------------------
 SPEED_RANGE_MARGIN = 1.05  # windows faster than 105 % of the training speed are not scored

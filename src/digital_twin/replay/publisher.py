@@ -7,6 +7,7 @@ sent exactly as recorded. While running, the replay obeys commands on `CONTROL_T
     {"cmd": "stop"}                     hold at the current position
     {"cmd": "restart"}                  play again from the beginning of the period
     {"cmd": "set_speed", "speed": 5}
+    {"cmd": "set_period", "start": "2025-05-14T07:40:00Z", "end": "end"}   play another period
 
 States: waiting (start-up delay) -> running <-> stopped, running -> finished.
 Each playback from the beginning is a new "run" with its own id and message counters.
@@ -40,7 +41,7 @@ from ..sensors import SENSORS
 from ..timeutil import format_utc
 from .schedule import Schedule
 
-COMMANDS = ("start", "stop", "restart", "set_speed")
+COMMANDS = ("start", "stop", "restart", "set_speed", "set_period")
 STATUS_EVERY_S = 1.0
 # Backpressure: at most about CHECKPOINT_EVERY * MAX_CHECKPOINTS readings may be waiting to be sent.
 CHECKPOINT_EVERY = 1000
@@ -78,21 +79,29 @@ class Replayer:
         speed: float,
         initial: dict,
         clock: Callable[[], float] = time.perf_counter,
+        periods: Callable[[str, str], tuple[pd.DataFrame, dict]] | None = None,
     ) -> None:
+        """`periods(start, end)` returns the rows and the initial situation of another period,
+        or raises ValueError; without it the period cannot be changed while running."""
         if not valid_speed(speed):
             raise ValueError(f"speed must be {REPLAY_SPEED_MIN:g}..{REPLAY_SPEED_MAX:g}: {speed}")
         self.client = client
         self.speed = float(speed)
-        self.initial = initial
         self.clock = clock
-        self.t = frame[EPOCH_COLUMN].to_numpy()
-        self.timestamps = frame[TIMESTAMP_COLUMN].to_numpy(dtype=object)
-        self.values = frame[[s.column for s in SENSORS]].to_numpy(dtype=object)
-        self.mask = publish_mask(frame)
+        self.periods = periods
+        self.error: str | None = None  # why the last period request was refused
+        self._load(frame, initial)
         self.topics = [sensor_topic(s.name) for s in SENSORS]
         self._commands: deque[dict] = deque()  # filled by the MQTT thread
         self._wake = threading.Event()
         self._new_run()
+
+    def _load(self, frame: pd.DataFrame, initial: dict) -> None:
+        self.initial = initial
+        self.t = frame[EPOCH_COLUMN].to_numpy()
+        self.timestamps = frame[TIMESTAMP_COLUMN].to_numpy(dtype=object)
+        self.values = frame[[s.column for s in SENSORS]].to_numpy(dtype=object)
+        self.mask = publish_mask(frame)
 
     def _new_run(self) -> None:
         self.run_id = uuid.uuid4().hex[:8]
@@ -113,8 +122,10 @@ class Replayer:
         try:
             command = json.loads(message.payload)
             name = command.get("cmd")
-            if name not in COMMANDS or (
-                name == "set_speed" and not valid_speed(command.get("speed"))
+            if (
+                name not in COMMANDS
+                or (name == "set_speed" and not valid_speed(command.get("speed")))
+                or (name == "set_period" and not isinstance(command.get("start"), str))
             ):
                 log.warning("rejected control message: %s", command)
                 return
@@ -133,6 +144,8 @@ class Replayer:
             name = command["cmd"]
             if name == "set_speed":
                 self._set_speed(float(command["speed"]))
+            elif name == "set_period":
+                self._set_period(command["start"], str(command.get("end") or "end"))
             elif name == "stop":
                 self._hold()
             elif name == "restart" or (name == "start" and self.state == "finished"):
@@ -147,6 +160,25 @@ class Replayer:
         self.speed = speed
         if self._schedule:
             self._schedule.set_speed(speed, self.clock())
+        self.publish_status()
+
+    def _set_period(self, start: str, end: str) -> None:
+        """Replace the rows to play and start a new run on them. A refused period changes
+        nothing; the reason is shown in the status."""
+        if self.periods is None:
+            self.error = "this replay cannot change its period"
+        else:
+            try:
+                frame, initial = self.periods(start, end)
+            except ValueError as error:
+                self.error = str(error)
+            else:
+                self.error = None
+                self._load(frame, initial)
+                self._restart_requested = True
+                log.info("new period %s - %s UTC", format_utc(self.t[0]), format_utc(self.t[-1]))
+        if self.error:
+            log.warning("period refused: %s", self.error)
         self.publish_status()
 
     def _hold(self) -> None:
@@ -183,6 +215,7 @@ class Replayer:
             "data_t": self.data_t,
             "sent_total": sum(self.counts),
             "lag_ms": lag_stats(self.lag[-5000:]),
+            "error": self.error,
             **extra,
         }
         return self.client.publish(STATUS_TOPIC, json.dumps(status), qos=QOS, retain=True)

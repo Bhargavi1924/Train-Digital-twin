@@ -1,7 +1,7 @@
 # Design notes
 
-Describes what is implemented. The assignment's discussion of alternative representation models
-still has to be written.
+Describes what is implemented, how the parts talk to each other, and why the representation model
+looks the way it does.
 
 ## Components
 
@@ -12,6 +12,20 @@ still has to be written.
 | Twin | `python -m digital_twin.twin` | checks readings, maintains the model, scores vibration, serves the dashboard |
 | Training | `python -m digital_twin.ml.train` | fits the anomaly model on the first 50 minutes |
 | Evaluation | `python -m digital_twin.ml.evaluate` | compares methods with simulated faults ([results](validation.md)) |
+
+**Data flow.** `vibration_raw.csv` → replay (one topic per sensor, `train/<name>`) → Mosquitto →
+twin: arrival checks → speed, position and 1 s vibration windows → model → segments, alarms,
+drift → snapshot and changes over a websocket → dashboard. The twin only reads the sensor topics.
+
+**Control flow.** Dashboard button → `POST /api/replay/...` on the twin → `replay/control` →
+replay. The replay answers on `replay/status` (retained) and, for every new run, `replay/init`
+(retained) with the initial situation. A new run id makes the twin start from a clean state, and
+readings still in flight from the old run are ignored.
+
+**Libraries.** paho-mqtt (MQTT client), pandas and numpy (reading the file, features), FastAPI
+and uvicorn (API, websocket, dashboard files), pydantic (checking API requests), scikit-learn
+(only in `ml/evaluate.py`, for the methods we compared against), Leaflet (map) and Chart.js
+(charts) in the browser, Mosquitto as broker. Tests use pytest and httpx, linting ruff.
 
 Inside the twin, the MQTT network thread only queues messages. A worker thread applies them in
 batches every 20 ms and scores the finished vibration windows in one model call.
@@ -74,8 +88,30 @@ applied one second of data time late.
 **Events.** Motion state change, anomaly alert (2 of the last 3 windows flagged, at most one per
 10 s), sensor disturbed, data gap, failed data check, drift on or off.
 
-**Initial situation.** For a chosen START, the replay derives position and distance from the rows
-before START and publishes them once on `replay/init`. Segment health starts empty.
+**Initial situation.** For a chosen start, the replay derives position and distance from the rows
+before it and publishes them once on `replay/init`. Segment health starts empty. The start comes
+from `START` when the replay is launched, or from the period typed on the dashboard
+(`set_period`); either way it must lie after the training period.
+
+## Why this representation
+
+We looked at four other ways to represent the journey.
+
+| Option | What it would give | Why not here |
+|---|---|---|
+| Raw time series (one chart per sensor) | simplest, nothing hidden | answers *when*, not *where*; the user has to find the place and the conditions themselves |
+| Knowledge graph / ontology (e.g. RDF with a railway vocabulary) | links to asset registers, queries across trains and lines | one train, one sensor node and one line: the effort does not pay off, and updating a graph 40 times a second is slow |
+| Physics model of train and track (multibody dynamics) | could estimate track irregularity itself, not just "unusual" | needs vehicle and track parameters we do not have, and the sensor position in the train is unknown |
+| Grid over the map | easy spatial lookup | the track is a line; cells cut it in arbitrary places and mix parallel tracks |
+
+We chose **entities with state machines on a chain of 2 km track sections**. The users' question is
+"which kilometre of track should we look at", and the section is the unit of that answer. Each
+reading changes a few fields and maybe one state, so the twin keeps up with the replay. Each state
+has a rule that can be read and tested, which is what makes an alarm explainable.
+
+The price: sections are a fixed 2 km, not real track assets (switches, bridges, rail joints), and a
+fault on the border is split over two sections. Bridges, tunnels and points from OpenStreetMap are
+listed with each alarm to partly make up for that.
 
 ## Anomaly detection
 
@@ -96,3 +132,8 @@ feature drifts when it is further away than any stretch of the training period w
 only after 60 s of data.
 Drift is not an alarm, because it names no place to inspect. The dashboard shows it in a Model
 reliability panel, and alarms raised during drift are tagged as less reliable.
+
+**Handling drift.** The model is never changed by the twin. When drift lasts, an engineer decides
+whether to train again with a later end of the training period (`--train-minutes`), leaving out
+the windows the current model flagged (`--leave-out-flagged`), so a fault that was already
+reported is not learned as normal. The replay then starts after the new training period.

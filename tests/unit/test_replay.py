@@ -238,3 +238,51 @@ def test_stop_during_the_start_up_delay_prevents_the_start(recording_file):
 
     assert script.states() == ["waiting", "stopped"]
     assert not sent_at(script.client, "train/imu/accel_x")
+
+
+# ---- another period chosen while running ---------------------------------------------------
+def period_script(frame, train_end):
+    def periods(start, end):
+        history, period = select_period(frame, start, end, 0, {"train_end": train_end})
+        return period, initial_situation(history)
+
+    script = Scripted(frame.iloc[400:])
+    script.replayer.periods = periods
+    return script
+
+
+def test_a_new_period_starts_a_new_run_with_its_own_initial_situation(recording_file):
+    frame = load_raw(recording_file)
+    script = period_script(frame, float(frame["t"].iloc[399]))
+    later = str(frame["t"].iloc[999])
+    script.replayer.request({"cmd": "set_period", "start": later, "end": "end"})
+    script.run()
+
+    first, second = script.runs()
+    inits = [json.loads(p) for _, t, p in script.client.published if t == INIT_TOPIC]
+    readings = [json.loads(p) for _, t, p in script.client.published if t == "train/imu/accel_x"]
+    assert first != second
+    assert inits[1]["distance_m"] == pytest.approx(SPEED_MS * 25, rel=0.02)
+    assert {r["run"] for r in readings} == {second}  # the old period was never played
+    assert len(readings) == 200
+
+
+@pytest.mark.parametrize(
+    ("start", "end", "reason"),
+    [
+        ("begin", "end", "after the training period"),
+        ("2025-05-14T07:00:25Z", "2025-05-14T07:00:20Z", "after its start"),
+        ("2025-05-14T09:00:00Z", "end", "after its start"),  # later than the recording
+        ("yesterday", "end", ""),
+    ],
+)
+def test_a_refused_period_changes_nothing_and_says_why(recording_file, start, end, reason):
+    frame = load_raw(recording_file)
+    script = period_script(frame, float(frame["t"].iloc[399]))
+    script.replayer.request({"cmd": "set_period", "start": start, "end": end})
+    script.run()
+
+    statuses = [json.loads(p) for _, t, p in script.client.published if t == STATUS_TOPIC]
+    assert len(script.runs()) == 1
+    assert len(sent_at(script.client, "train/imu/accel_x")) == 800
+    assert any(s["error"] and reason in s["error"] for s in statuses)

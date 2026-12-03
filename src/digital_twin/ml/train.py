@@ -17,6 +17,7 @@ import numpy as np
 import pandas as pd
 
 from ..config import (
+    BY_SPEED,
     DRIFT_MIN_LIMIT,
     DRIFT_WINDOWS,
     GYRO_LIMIT_FACTOR,
@@ -31,7 +32,7 @@ from ..processing.features import FEATURES, Window, iter_windows
 from ..sensors import ACCEL_NAMES, BY_NAME, GPS_NAMES, GYRO_NAMES
 from ..settings import Settings
 from ..timeutil import format_utc
-from .model import FORMAT, MODEL_FILE, OLD_FILES, fit
+from .model import FORMAT, MODEL_FILE, OLD_FILES, AnomalyModel, fit
 
 log = logging.getLogger(__name__)
 
@@ -72,12 +73,30 @@ def drift_reference(features: np.ndarray) -> dict:
     return {"mean": mean.tolist(), "std": std.tolist(), "limit": limit.tolist()}
 
 
+def without_flagged(windows: list[Window], previous: str) -> tuple[list[Window], int]:
+    """The windows an earlier model did not flag, and how many were left out."""
+    old = AnomalyModel.load(previous)
+    if old is None:
+        raise ValueError(f"no model in {previous}")
+    scores = [
+        a.score for a in old.assess([w.features for w in windows], [w.speed_kmh for w in windows])
+    ]
+    kept = [w for w, score in zip(windows, scores, strict=True) if score <= old.threshold]
+    log.info("left out %d windows the model in %s flagged", len(windows) - len(kept), previous)
+    return kept, len(windows) - len(kept)
+
+
 def train(
     data: str,
     out: str,
     train_minutes: float = TRAIN_MINUTES,
     quantile: float = THRESHOLD_QUANTILE,
+    by_speed: bool = BY_SPEED,
+    previous: str | None = None,
 ) -> dict:
+    """Fits the model on the first `train_minutes`. With `previous` (the folder of an earlier
+    model), windows that model flagged are left out, so a longer training period does not
+    learn a fault that was already reported as normal."""
     df = load_raw(data)
     start = float(df[EPOCH_COLUMN].iloc[0])
     training = training_rows(df, train_minutes)
@@ -87,14 +106,20 @@ def train(
     windows = windows_of(training)
     gyro_limit = max(1.0, GYRO_LIMIT_FACTOR * max(w.gyro_max for w in windows))
     windows = [w for w in windows if np.isfinite(w.features).all()]
+    left_out = 0
+    if previous is not None:
+        windows, left_out = without_flagged(windows, previous)
     features = np.array([w.features for w in windows])
-    speed_max = float(np.percentile([w.speed_kmh for w in windows], 99.5))
+    speeds = np.array([w.speed_kmh for w in windows])
+    speed_max = float(np.percentile(speeds, 99.5))
 
-    model, threshold, block_rates = fit(features, quantile)
+    model, threshold, block_rates = fit(features, quantile, speeds if by_speed else None)
     rms = features[:, FEATURES.index("rms")]
     meta = {
         "format": FORMAT,
-        "algorithm": "vibration strength and axis pattern compared with the training period",
+        "algorithm": "vibration strength and axis pattern compared with the training period"
+        + (", per speed" if by_speed else ""),
+        "by_speed": by_speed,
         "features": FEATURES,
         "window_s": WINDOW_S,
         "train_start": start,
@@ -104,6 +129,8 @@ def train(
             training.to_csv(index=False, lineterminator="\n").encode()
         ).hexdigest(),
         "n_windows": len(windows),
+        "left_out_flagged": left_out,
+        "previous_model": previous,
         "quantile": quantile,
         "threshold": threshold,
         "held_out_flag_rate_per_block": [round(rate, 4) for rate in block_rates],
@@ -111,13 +138,20 @@ def train(
         "gyro_limit": gyro_limit,
         "rms_p99": float(np.quantile(rms, 0.99)),
         "rms_max": float(rms.max()),
-        "drift": drift_reference(features),
+        # drift is measured on what the model compares, so a change of speed alone is not drift
+        "drift": drift_reference(model.normalise(features, speeds)),
         "parameters": {
             "mean": model.mean.tolist(),
             "std": model.std.tolist(),
             "precision": model.precision.tolist(),
             "strength_limit": model.strength_limit,
             "pattern_limit": model.pattern_limit,
+            "speed_baseline": None
+            if model.baseline is None
+            else {
+                "speed_kmh": model.baseline.speed_kmh.tolist(),
+                "level": model.baseline.level.tolist(),
+            },
         },
     }
     directory = Path(out)
@@ -161,9 +195,26 @@ def main() -> None:
         default=THRESHOLD_QUANTILE,
         help="share of held-out training windows that fall above the threshold",
     )
+    parser.add_argument(
+        "--by-speed",
+        action="store_true",
+        help="judge vibration per speed band (tried, worse on this recording)",
+    )
+    parser.add_argument(
+        "--leave-out-flagged",
+        metavar="MODEL_DIR",
+        help="after drift: train on a longer period, without the windows this model flagged",
+    )
     args = parser.parse_args()
     configure_logging()
-    train(args.data, args.out, args.train_minutes, args.quantile)
+    train(
+        args.data,
+        args.out,
+        args.train_minutes,
+        args.quantile,
+        by_speed=args.by_speed,
+        previous=args.leave_out_flagged,
+    )
 
 
 if __name__ == "__main__":

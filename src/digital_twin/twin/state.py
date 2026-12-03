@@ -436,8 +436,12 @@ class TwinState:
         if not pending:
             return
         scorable = [not item.disturbed and self._can_score(item.window) for item in pending]
-        features = [item.window.features for item, ok in zip(pending, scorable, strict=True) if ok]
-        assessments = iter(self.model.assess(features) if features else [])
+        judged = [item.window for item, ok in zip(pending, scorable, strict=True) if ok]
+        assessments = iter(
+            self.model.assess([w.features for w in judged], [w.speed_kmh for w in judged])
+            if judged
+            else []
+        )
         with self.lock:
             if epoch != self.epoch:
                 return
@@ -504,7 +508,9 @@ class TwinState:
             self._raise_alert(item, result)
         if sustained:
             self._escalate_alert(window.t1)
-        change = self.drift.update(window.t1, window.features)
+        change = self.drift.update(
+            window.t1, self.model.normalise(window.features, window.speed_kmh)
+        )
         if change:
             self._event(window.t1, "drift", change)
 

@@ -38,6 +38,11 @@ class ControlRequest(BaseModel):
     action: Literal["start", "stop", "restart"]
 
 
+class PeriodRequest(BaseModel):
+    start: str = Field(min_length=1, max_length=40)  # auto | begin | ISO time | epoch seconds
+    end: str = Field(default="end", max_length=40)
+
+
 def create_app(service: TwinService) -> FastAPI:
     state = service.state
 
@@ -110,6 +115,13 @@ def create_app(service: TwinService) -> FastAPI:
         require_replay()
         service.send_replay_command(request.action)
         return {"requested": request.action}
+
+    @app.post("/api/replay/period", status_code=202)
+    def set_period(request: PeriodRequest) -> dict:
+        """The replay checks the period itself and reports a refusal in its status."""
+        require_replay()
+        service.send_replay_command("set_period", start=request.start, end=request.end or "end")
+        return {"requested": {"start": request.start, "end": request.end}}
 
     @app.websocket("/ws")
     async def websocket(sock: WebSocket) -> None:

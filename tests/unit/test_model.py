@@ -62,6 +62,73 @@ def test_the_reason_and_axis_are_explained(fitted):
     assert second.reason == PATTERN and second.axis == "y"
 
 
+# ---- judging per speed -------------------------------------------------------------------------
+def at_speed(rng, kmh):
+    """Normal vibration that grows with speed, as on the real line."""
+    return rng.normal(0, np.array([15, 12, 30]) * (0.3 + kmh / 150), (HZ, 3))
+
+
+@pytest.fixture(scope="module")
+def mixed_speeds():
+    rng = np.random.default_rng(4)
+    speeds = rng.uniform(20, 300, 2000)
+    features = np.array([window_features(at_speed(rng, v)) for v in speeds])
+    return features, speeds
+
+
+def share_flagged(model, threshold, kmh, fault=None, by_speed=True):
+    rng = np.random.default_rng(5)
+    samples = [at_speed(rng, kmh) for _ in range(200)]
+    if fault:
+        samples = [fault(s, rng) for s in samples]
+    features = np.array([window_features(s) for s in samples])
+    speed = np.full(len(features), kmh) if by_speed else None
+    return (model.scores(features, speed) > threshold).mean()
+
+
+def test_a_fault_at_low_speed_is_found_only_when_judged_per_speed(mixed_speeds):
+    features, speeds = mixed_speeds
+    per_speed, t1, _ = fit(features, speed_kmh=speeds)
+    one_limit, t2, _ = fit(features)
+
+    assert share_flagged(per_speed, t1, 60, stronger(2.0)) > 0.9
+    assert share_flagged(one_limit, t2, 60, stronger(2.0), by_speed=False) < 0.2
+
+
+def test_normal_vibration_at_any_speed_is_rarely_flagged_per_speed(mixed_speeds):
+    features, speeds = mixed_speeds
+    model, threshold, _ = fit(features, speed_kmh=speeds)
+
+    for kmh in (40, 150, 280):
+        assert share_flagged(model, threshold, kmh) < 0.05
+
+
+def test_a_model_per_speed_needs_the_speed(mixed_speeds):
+    features, speeds = mixed_speeds
+    model, _, _ = fit(features, speed_kmh=speeds)
+
+    with pytest.raises(ValueError, match="speed"):
+        model.scores(features[:3])
+
+
+def test_retraining_leaves_out_what_the_earlier_model_flagged(tmp_path):
+    frame = make_recording(seconds=150)
+    path = tmp_path / "r.csv"
+    frame.to_csv(path, index=False)
+    first = train(str(path), str(tmp_path / "first"), train_minutes=1.0)
+    rough = frame.copy()
+    rough.loc[np.arange(len(frame)) // HZ % 20 == 10, "ACCEL_Z"] *= 8  # one rough second in 20
+    rough.to_csv(path, index=False)
+
+    second = train(
+        str(path), str(tmp_path / "second"), train_minutes=2.0, previous=str(tmp_path / "first")
+    )
+
+    assert first["left_out_flagged"] == 0
+    assert second["left_out_flagged"] >= 5
+    assert second["previous_model"] == str(tmp_path / "first")
+
+
 # ---- nothing after the training period reaches the model ----------------------------------------
 def trained(tmp_path, frame, name):
     path = tmp_path / f"{name}.csv"
@@ -103,7 +170,8 @@ def test_judging_data_does_not_change_the_model(tmp_path):
     model = AnomalyModel.load(str(tmp_path))
     before = (model.model.mean.copy(), model.model.precision.copy(), model.threshold)
 
-    model.assess([w.features for w in windows_of(load_raw(str(path)))])
+    windows = windows_of(load_raw(str(path)))
+    model.assess([w.features for w in windows], [w.speed_kmh for w in windows])
 
     assert np.array_equal(model.model.mean, before[0])
     assert np.array_equal(model.model.precision, before[1])

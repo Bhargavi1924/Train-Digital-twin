@@ -9,6 +9,27 @@ operating conditions around it. **Users.** Maintenance engineers, who examine fl
 sections and the supporting readings, and inspection planners, who prioritise locations for
 follow-up inspections.
 
+**How they use it.**
+- After a run, a planner opens the route health and the alarm list and decides which sections go
+  on the next inspection trip. Serious sections first, then warnings with several alarms.
+- An engineer clicks an alarm and checks the evidence: the vibration around it, the speed, the
+  bend, nearby bridges, tunnels and points, and the reasons to trust it less (GPS unreliable,
+  drift, sensor moved). Then they decide whether it is worth a visit.
+- To look at one stretch again, an engineer replays only that period, slower if needed, from the
+  dashboard.
+
+**Requirements.**
+
+| | The twin must |
+|---|---|
+| R1 | replay every sensor as its own stream, with the original timing, at a chosen speed and period |
+| R2 | always show the state of the most recent reading |
+| R3 | locate vibration on the route, per 2 km track section |
+| R4 | judge vibration against what is normal, learned only from data before the replay |
+| R5 | explain each alarm: why, which axis, where, at what speed, with the readings around it |
+| R6 | report invalid data, unreliable GPS, a moved sensor and drift instead of hiding them |
+| R7 | run on another machine with one command |
+
 ```
 vibration_raw.csv ─► replay ─► MQTT broker ─► twin (checks, model, ML) ─► dashboard
                        ▲            │                     │
@@ -27,7 +48,10 @@ docker compose up --build               # start broker, twin and replay
 
 Open <http://localhost:8000>. The replay starts after about 10 s, right after the training period.
 The dashboard controls the replay: **Start**, **Stop** (holds the current position),
-**Restart** (from the beginning, with a clean twin) and the speed.
+**Restart** (from the beginning, with a clean twin), the speed, and the **period**: type a start and
+end time (for example `07:40` to `07:50`, UTC on the day of the recording) and press **Play**. A new
+period starts a new run with a clean twin and its own initial situation. A start inside the
+training period is refused and the reason is shown next to the button.
 
 | Task | Command |
 |---|---|
@@ -47,7 +71,9 @@ src/digital_twin/
   dataset.py       reads the CSV unchanged        messaging.py   topics and payloads
   processing/      quality checks, speed, alignment, vibration features
   replay/          schedule, publisher, initial situation
-  twin/            representation model, MQTT ingest, web API, dashboard (dashboard/)
+  twin/            representation model, MQTT ingest, web API, dashboard (dashboard/;
+                   Leaflet and Chart.js are kept in dashboard/vendor, so no CDN is needed;
+                   the map tiles still come from openstreetmap.org)
   ml/              training, evaluation and the anomaly model
 tests/             unit and integration tests
 docker/            broker configuration
@@ -102,7 +128,7 @@ The units `mg` and `uT` are assumptions; the dataset page does not document them
 |---|---|
 | `replay/init` (retained) | position and distance at the start of the replayed period |
 | `replay/status` (retained) | state, speed, progress, timing error, final counts |
-| `replay/control` | `{"cmd": "start"}`, `"stop"`, `"restart"`, `{"cmd": "set_speed", "speed": 5}` |
+| `replay/control` | `{"cmd": "start"}`, `"stop"`, `"restart"`, `{"cmd": "set_speed", "speed": 5}`, `{"cmd": "set_period", "start": "2025-05-14T07:40:00Z", "end": "end"}` |
 
 ## Incoming data checks
 
@@ -115,10 +141,20 @@ messages and implausible GPS speeds are also counted and reported.
 
 The model learns what vibration looks like in the first 50 minutes of the journey and is then
 frozen. During the replay it flags seconds that are unlike that, saying why (too strong, or an
-unusual pattern across the three axes). While the sensor itself is being moved, nothing is judged.
+unusual pattern across the three axes). We also tried judging vibration per speed band
+(`train --by-speed`); on this recording it gave more false alarms and found fewer faults, so it is
+off. While the sensor itself is being moved, nothing is judged.
 Click an alarm or a track section on the dashboard to see the evidence. The **Model reliability**
 panel warns when vibration has drifted from training; its details show
-which features moved away from training. `python -m digital_twin.ml.evaluate --replay-report`
+which features moved away from training. Drift does not change the model by itself. If it lasts,
+an engineer can train again on a longer period, leaving out what the current model flagged:
+
+```bash
+docker compose run --rm train python -m digital_twin.ml.train --data /data/vibration_raw.csv \
+    --out /model --train-minutes 70 --leave-out-flagged /model
+```
+
+The replay then starts after the new training period. `python -m digital_twin.ml.evaluate --replay-report`
 compares methods and describes the result; see [docs/validation.md](docs/validation.md).
 
 ## Performance
@@ -162,5 +198,6 @@ online-only links; move the repository outside OneDrive or re-save the file name
   320 km/h are rejected and the last plausible speed is shown (about 5 % of the journey). The
   catch-up cannot be repaired, so speed and motion state can be wrong around those stretches.
 - **Machine learning** has no labelled anomalies, so its accuracy on real defects is unknown. It
-  knows only the first 50 minutes, and mostly misses small increases in vibration.
+  knows only the first 50 minutes, and mostly misses small increases in vibration. One limit holds
+  for every speed, so a fault at low speed has to be stronger to be noticed.
 - One journey and one sensor node. Thresholds are in `config.py` and are not yet validated.

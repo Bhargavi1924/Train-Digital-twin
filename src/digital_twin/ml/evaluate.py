@@ -28,7 +28,7 @@ from .train import training_rows, windows_of
 
 FAULTS_PER_BLOCK = 120
 SAMPLE_HZ = 40.0
-Score = Callable[[np.ndarray], np.ndarray]  # features (n, 7) -> score, higher = more unusual
+Score = Callable[[np.ndarray, np.ndarray], np.ndarray]  # (features (n, 7), km/h) -> score
 
 
 # ---- simulated faults ---------------------------------------------------------------------------
@@ -71,33 +71,39 @@ FAULTS = {
 }
 
 
-# ---- candidate methods, each fitted on training features ----------------------------------------
-def _used(features: np.ndarray) -> Score:
-    return VibrationModel.fit_parts(features).scores
+# ---- candidate methods, each fitted on training features and speeds -----------------------------
+def _by_speed(features: np.ndarray, speed: np.ndarray) -> Score:
+    return VibrationModel.fit_parts(features, speed).scores
 
 
-def _strength_only(features: np.ndarray) -> Score:
-    return lambda x: x[:, FEATURES.index("rms")]
-
-
-def _pattern_only(features: np.ndarray) -> Score:
+def _one_limit(features: np.ndarray, speed: np.ndarray) -> Score:
     model = VibrationModel.fit_parts(features)
-    return lambda x: model.parts(x)[1]
+    return lambda x, v: model.scores(x)
 
 
-def _robust_pattern(features: np.ndarray) -> Score:
+def _strength_only(features: np.ndarray, speed: np.ndarray) -> Score:
+    return lambda x, v: x[:, FEATURES.index("rms")]
+
+
+def _pattern_only(features: np.ndarray, speed: np.ndarray) -> Score:
+    model = VibrationModel.fit_parts(features)
+    return lambda x, v: model.parts(x)[1]
+
+
+def _robust_pattern(features: np.ndarray, speed: np.ndarray) -> Score:
     estimator = MinCovDet(random_state=0).fit(np.sqrt(features[:, 1:]))
-    return lambda x: np.sqrt(estimator.mahalanobis(np.sqrt(x[:, 1:])))
+    return lambda x, v: np.sqrt(estimator.mahalanobis(np.sqrt(x[:, 1:])))
 
 
-def _isolation_forest(features: np.ndarray) -> Score:
+def _isolation_forest(features: np.ndarray, speed: np.ndarray) -> Score:
     forest = make_pipeline(StandardScaler(), IsolationForest(random_state=0))
     forest.fit(features)
-    return lambda x: -forest.score_samples(x)
+    return lambda x, v: -forest.score_samples(x)
 
 
 METHODS = {
-    "strength + pattern (used)": _used,
+    "strength + pattern (used)": _one_limit,
+    "strength + pattern, per speed": _by_speed,
     "strength only (RMS limit)": _strength_only,
     "pattern only": _pattern_only,
     "pattern only, robust covariance": _robust_pattern,
@@ -109,31 +115,34 @@ def compare(windows: list[Window]) -> dict[str, dict[str, float]]:
     """False flags and share of simulated faults found, per method. Nested cross-validation:
     the threshold also comes from blocks other than the one being judged."""
     features = np.array([w.features for w in windows])
+    speed = np.array([w.speed_kmh for w in windows])
     block = blocks(len(windows))
     rng = np.random.default_rng(0)
-    faulty = {}
+    faulty, picked = {}, {}
     for k in range(CV_BLOCKS):
         rows = np.flatnonzero(block == k)
-        pick = rng.choice(rows, min(FAULTS_PER_BLOCK, len(rows)), replace=False)
+        picked[k] = rng.choice(rows, min(FAULTS_PER_BLOCK, len(rows)), replace=False)
         for name, fault in FAULTS.items():
             faulty[k, name] = np.array(
-                [window_features(fault(windows[i].samples, rng)) for i in pick]
+                [window_features(fault(windows[i].samples, rng)) for i in picked[k]]
             )
 
     results = {}
     for method, build in METHODS.items():
         false_flags, found = [], {name: [] for name in FAULTS}
         for k in range(CV_BLOCKS):
-            inner = [
-                build(features[(block != k) & (block != j)])(features[block == j])
-                for j in range(CV_BLOCKS)
-                if j != k
-            ]
+            inner = []
+            for j in range(CV_BLOCKS):
+                if j != k:
+                    rest = (block != k) & (block != j)
+                    inner.append(
+                        build(features[rest], speed[rest])(features[block == j], speed[block == j])
+                    )
             threshold = np.quantile(np.concatenate(inner), 1 - THRESHOLD_QUANTILE)
-            score = build(features[block != k])
-            false_flags.append((score(features[block == k]) > threshold).mean())
+            score = build(features[block != k], speed[block != k])
+            false_flags.append((score(features[block == k], speed[block == k]) > threshold).mean())
             for name in FAULTS:
-                found[name].append((score(faulty[k, name]) > threshold).mean())
+                found[name].append((score(faulty[k, name], speed[picked[k]]) > threshold).mean())
         results[method] = {
             "false": float(np.mean(false_flags)),
             "worst block": float(np.max(false_flags)),
@@ -144,9 +153,9 @@ def compare(windows: list[Window]) -> dict[str, dict[str, float]]:
 
 def print_comparison(results: dict[str, dict[str, float]]) -> None:
     names = ["false", "worst block", *FAULTS]
-    print("method".ljust(33) + "".join(name.rjust(12) for name in names))
+    print("method".ljust(38) + "".join(name.rjust(12) for name in names))
     for method, row in results.items():
-        print(method.ljust(33) + "".join(f"{row[name]:12.1%}" for name in names))
+        print(method.ljust(38) + "".join(f"{row[name]:12.1%}" for name in names))
 
 
 # ---- the saved model on the period after training -----------------------------------------------
@@ -166,7 +175,7 @@ def replay_report(windows: list[Window], model: AnomalyModel) -> None:
     disturbed = [j.item for j in after if j.disturbed]
     limit = meta["speed_max_kmh"] * SPEED_RANGE_MARGIN
     scored = [j.item for j in after if not j.disturbed and j.item.speed_kmh <= limit]
-    assessments = model.assess([w.features for w in scored])
+    assessments = model.assess([w.features for w in scored], [w.speed_kmh for w in scored])
     flagged = [
         (w, a) for w, a in zip(scored, assessments, strict=True) if a.score > model.threshold
     ]
