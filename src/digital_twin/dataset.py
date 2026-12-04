@@ -1,9 +1,3 @@
-"""Reading vibration_raw.csv without altering it.
-
-Values and timestamps are kept as the exact text found in the file. Checking whether they make
-sense is the receiver's job (see processing/quality.py). The only thing done here is ordering the
-rows by their own timestamp, which the replay schedule requires.
-"""
 
 import numpy as np
 import pandas as pd

@@ -1,4 +1,3 @@
-"""The track reference built from OpenStreetMap."""
 
 import math
 

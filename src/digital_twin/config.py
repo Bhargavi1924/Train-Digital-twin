@@ -1,4 +1,3 @@
-"""Thresholds and limits of the twin, in one place."""
 
 # ---- incoming data checks -----------------------------------------------------------------
 # Readings outside these ranges are reported and not used for derived state.

@@ -1,11 +1,3 @@
-"""End to end through a real MQTT broker: nothing may be lost.
-
-    docker run -d -p 18830:1883 -v ./docker/mosquitto.conf:/mosquitto/config/mosquitto.conf:ro \
-        eclipse-mosquitto:2
-    TEST_MQTT_PORT=18830 pytest -m integration
-
-Use a broker of its own, not the one of a running demo.
-"""
 
 import os
 import time

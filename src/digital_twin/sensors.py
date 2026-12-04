@@ -1,8 +1,3 @@
-"""The sensor catalogue: every informative column of the dataset is one sensor.
-
-All sensors are periodic. Slow sensors are logged at 40 Hz by repeating their last value, so the
-replay publishes those only when the logged value changes.
-"""
 
 from dataclasses import dataclass
 from enum import StrEnum

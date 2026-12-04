@@ -1,12 +1,4 @@
-"""The representation model of the digital twin and how incoming readings change it.
 
-No network code here: `handle(name, message)` is called for every sensor message, so the model
-can be tested without a broker. Call `score_pending()` after a batch of messages to run the
-anomaly model on the vibration windows completed in that batch.
-
-Events: motion state change, anomaly alert, sensor disturbed, data gap, failed data check,
-drift on/off.
-"""
 
 import threading
 from collections import deque

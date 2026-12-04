@@ -1,4 +1,3 @@
-"""The representation model, the ingest worker and the API."""
 
 import json
 import re

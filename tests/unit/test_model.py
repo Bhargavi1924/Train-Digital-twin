@@ -1,4 +1,3 @@
-"""The anomaly model, the split between training and replay, disturbance and drift."""
 
 import json
 

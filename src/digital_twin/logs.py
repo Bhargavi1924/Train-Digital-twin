@@ -1,4 +1,3 @@
-"""Logging setup shared by the command line entry points."""
 
 import logging
 import os

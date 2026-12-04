@@ -1,4 +1,3 @@
-"""MQTT topics, message formats and client creation shared by the replay and the twin."""
 
 import json
 import logging

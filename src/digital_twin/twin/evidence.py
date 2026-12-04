@@ -1,4 +1,3 @@
-"""What an engineer needs to check an alarm: the vibration around it and how far to trust it."""
 
 from collections.abc import Iterable
 

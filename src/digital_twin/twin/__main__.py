@@ -1,7 +1,4 @@
-"""Command line entry point of the twin service.
 
-python -m digital_twin.twin --port 8000
-"""
 
 import argparse
 import logging

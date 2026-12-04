@@ -1,4 +1,3 @@
-"""HTTP and websocket API of the twin; serves the dashboard."""
 
 import asyncio
 import hashlib

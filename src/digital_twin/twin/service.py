@@ -1,9 +1,4 @@
-"""MQTT side of the twin.
 
-The network thread only puts messages on a queue, so it never blocks and the broker does not
-have to drop anything. A worker thread applies them to the state in batches and scores the
-vibration windows of each batch together.
-"""
 
 import json
 import logging

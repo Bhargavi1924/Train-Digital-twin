@@ -1,4 +1,3 @@
-"""Time conversion helpers. Dataset time is handled as UTC epoch seconds."""
 
 from datetime import UTC, datetime
 

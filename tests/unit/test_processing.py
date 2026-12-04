@@ -1,4 +1,3 @@
-"""Incoming data checks, alignment, speed estimation and vibration windows."""
 
 import numpy as np
 import pytest

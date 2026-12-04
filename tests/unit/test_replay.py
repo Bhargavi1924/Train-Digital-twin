@@ -1,4 +1,3 @@
-"""Replay timing, speed control and the choice of period."""
 
 import json
 

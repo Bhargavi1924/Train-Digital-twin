@@ -1,9 +1,3 @@
-"""Entities of the representation model.
-
-Train         position, speed, motion state, distance travelled, current track segment
-TrackSegment  2 km piece of the route: vibration statistics, share of anomalous windows, health
-Relations     Train --located_on--> TrackSegment --next--> TrackSegment
-"""
 
 from dataclasses import asdict, dataclass, field
 from enum import StrEnum

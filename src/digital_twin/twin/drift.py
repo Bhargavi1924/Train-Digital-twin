@@ -1,9 +1,4 @@
-"""Has the vibration moved away from the training period?
 
-Each feature's mean over the recent scored windows is compared with its training mean, in
-training standard deviations. Its limit is how far stretches of the training period itself strayed.
-This only reports: the model is never changed while the replay runs.
-"""
 
 from collections import deque
 

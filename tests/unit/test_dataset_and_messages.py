@@ -1,4 +1,3 @@
-"""The raw data must reach the broker exactly as recorded."""
 
 import json
 
