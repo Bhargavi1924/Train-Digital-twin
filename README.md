@@ -30,11 +30,6 @@ follow-up inspections.
 | R6 | report invalid data, unreliable GPS, a moved sensor and drift instead of hiding them |
 | R7 | run on another machine with one command |
 
-```
-vibration_raw.csv ─► replay ─► MQTT broker ─► twin (checks, model, ML) ─► dashboard
-                       ▲            │                     │
-                       └────────────┴── speed control ◄───┘
-```
 
 ## Run it
 
@@ -63,32 +58,7 @@ training period is refused and the reason is shown next to the button.
 runs without anomaly detection. With one, the replay refuses to start inside its training period.
 After updating the code, train again before starting.
 
-## Repository layout
 
-```
-src/digital_twin/
-  config.py        thresholds and limits          sensors.py     sensor catalogue
-  dataset.py       reads the CSV unchanged        messaging.py   topics and payloads
-  processing/      quality checks, speed, alignment, vibration features
-  replay/          schedule, publisher, initial situation
-  twin/            representation model, MQTT ingest, web API, dashboard (dashboard/;
-                   Leaflet and Chart.js are kept in dashboard/vendor, so no CDN is needed;
-                   the map tiles still come from openstreetmap.org)
-  ml/              training, evaluation and the anomaly model
-tests/             unit and integration tests
-docker/            broker configuration
-docs/              design notes
-```
-
-| Project step | Code |
-|---|---|
-| 1 Dataset | `sensors.py`, `dataset.py` |
-| 2 Replay | `replay/` |
-| 3 Representation model | `twin/entities.py`, `twin/state.py` ([notes](docs/architecture.md)) |
-| Second data source: track geometry | `track/` (© OpenStreetMap contributors, ODbL) |
-| 4 Machine learning | `ml/`, `processing/features.py` ([validation](docs/validation.md)) |
-| 5 Visualisation | `twin/dashboard/`, `twin/api.py` |
-| 6 Docker | `Dockerfile`, `compose.yaml` |
 
 ## Sensor streams
 
@@ -149,14 +119,6 @@ panel warns when vibration has drifted from training; its details show
 which features moved away from training. Drift does not change the model by itself. If it lasts,
 an engineer can train again on a longer period, leaving out what the current model flagged:
 
-```bash
-docker compose run --rm train python -m digital_twin.ml.train --data /data/vibration_raw.csv \
-    --out /model --train-minutes 70 --leave-out-flagged /model
-```
-
-The replay then starts after the new training period. `python -m digital_twin.ml.evaluate --replay-report`
-compares methods and describes the result; see [docs/validation.md](docs/validation.md).
-
 ## Performance
 
 Measured on a Windows laptop with Docker Desktop; it depends on what else the machine runs.
@@ -169,35 +131,8 @@ Measured on a Windows laptop with Docker Desktop; it depends on what else the ma
 The dashboard shows how far the twin is behind. `/api/stats` compares sent and received counts per
 topic after the replay has finished.
 
-## Development
 
-```bash
-python -m venv .venv
-.venv\Scripts\activate          # Linux/macOS: source .venv/bin/activate
-pip install -r requirements.txt -e ".[dev]"
-ruff check . && ruff format --check .
-pytest
-```
 
-The broker test needs a broker of its own:
 
-```bash
-docker run -d --rm -p 18830:1883 -v ./docker/mosquitto.conf:/mosquitto/config/mosquitto.conf:ro eclipse-mosquitto:2
-TEST_MQTT_PORT=18830 pytest -m integration     # PowerShell: $env:TEST_MQTT_PORT=18830; pytest -m integration
-```
 
-On Windows, if the Docker build fails with `invalid file request`, OneDrive has marked files as
-online-only links; move the repository outside OneDrive or re-save the file named in the error.
 
-## Known limits
-
-- **Track sections with unreliable GPS** are drawn dashed. A 2 km segment crossed faster than
-  350 km/h on average gets no health status, and its neighbours are marked as uncertain.
-  Vibration recorded while the positions lag may still be credited to a segment further back.
-- **GPS speed.** In parts of the recording the positions lag and then catch up. Speeds above
-  320 km/h are rejected and the last plausible speed is shown (about 5 % of the journey). The
-  catch-up cannot be repaired, so speed and motion state can be wrong around those stretches.
-- **Machine learning** has no labelled anomalies, so its accuracy on real defects is unknown. It
-  knows only the first 50 minutes, and mostly misses small increases in vibration. One limit holds
-  for every speed, so a fault at low speed has to be stronger to be noticed.
-- One journey and one sensor node. Thresholds are in `config.py` and are not yet validated.
